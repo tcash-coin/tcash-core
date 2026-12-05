@@ -1,0 +1,4 @@
+zebra-network peer_set::initialize::tests::vectors::listener_bans_zcashd_compat_peer_before_reserved_slot
+zebra-network peer_set::initialize::tests::vectors::listener_reserves_one_zcashd_compat_inbound_slot
+zebra-network peer_set::initialize::tests::vectors::listener_zcashd_compat_reconnect_bypasses_recent_ip_limit
+zebrad components::inbound::tests::real_peer_set::dropping_network_owner_stops_real_inbound_consumers

@@ -1,0 +1,50 @@
+[Unit]
+Description=TCASH Testnet faucet (infra/faucet/README.md)
+# Talks only to tcash-wallet's JSON-RPC on 127.0.0.1; serves HTTP on 127.0.0.1 behind a TLS reverse proxy.
+Wants=network-online.target
+After=network-online.target tcash-wallet.service
+
+[Service]
+# Its own unprivileged user: it holds no keys and must not be able to read the wallet's files.
+DynamicUser=true
+User=tcash-faucet
+Group=tcash-faucet
+EnvironmentFile=/etc/tcash-faucet/faucet.env
+# The secrets the env file names (FAUCET_WALLET_RPC_PASSWORD_FILE, FAUCET_CAPTCHA_SECRET_FILE) are passed in
+# with LoadCredential, so they can stay 0600 root; point the *_FILE variables at %d/<name>, e.g.
+# FAUCET_WALLET_RPC_PASSWORD_FILE=/run/credentials/tcash-faucet.service/wallet-rpc-password
+LoadCredential=wallet-rpc-password:/etc/tcash-faucet/wallet-rpc-password
+LoadCredential=captcha-secret:/etc/tcash-faucet/captcha-secret
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tcash-faucet/tcash-faucet
+Restart=on-failure
+RestartSec=10
+StateDirectory=tcash-faucet
+StateDirectoryMode=0700
+Environment=FAUCET_STATE_DIR=/var/lib/tcash-faucet
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+# Bounds the handler threads (the faucet itself caps them at 64; audit FC-28 f).
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

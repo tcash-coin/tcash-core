@@ -1,0 +1,20 @@
+[book]
+authors = ["Zcash Foundation <zebra@zfnd.org>"]
+language = "en"
+src = "src"
+title = "The Zebra Book"
+
+[preprocessor]
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output]
+
+[output.html]
+additional-js = ["mermaid.min.js", "mermaid-init.js", "lens-init.js"]
+additional-css = ["theme/css/custom.css"]
+# These match mdBook's own defaults. Pinned because theme/css/custom.css only
+# restyles these two -- coal, ayu and rust are left stock in the theme picker.
+default-theme = "light"
+preferred-dark-theme = "navy"

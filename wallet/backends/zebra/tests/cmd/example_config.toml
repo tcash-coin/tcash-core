@@ -1,0 +1,7 @@
+bin.name = "tcash-wallet-zebra"
+args = "example-config -o zallet.toml --this-is-beta-code-and-you-will-need-to-recreate-the-example-later"
+stdin = ""
+stdout = """
+tcash-wallet config written to zallet.toml
+"""
+stderr = "..."

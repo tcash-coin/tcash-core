@@ -1,0 +1,54 @@
+{
+    "enabled": true,
+    "coin": "tcash/testnet.json",
+
+    "address": "REPLACE_WITH_YOUR_POOL_Tm_ADDRESS",
+    "_comment_address": "A TCASH Testnet transparent (Tm...) address. Only the pool's identity: zebrad must accept it (validateaddress) or the pool won't start. Block rewards go to zebrad's [mining] miner_address, not here.",
+
+    "zAddress": "",
+    "tAddress": "",
+    "invalidAddress": "",
+    "_comment_payouts": "Payouts are off at launch (testnet-blocker plan §6a, Q8): every block reward goes to the pool node's miner_address (a TCASH UA with an Ironwood receiver). Turning on payouts needs the tcash-wallet (Zallet) adapter and a reviewed change.",
+
+    "walletInterval": 100000,
+    "rewardRecipients": {},
+
+    "paymentProcessing": {
+        "enabled": false,
+        "minConf": 10,
+        "paymentMode": "prop",
+        "paymentInterval": 120,
+        "minimumPayment": 0.05,
+        "maxBlocksPerPayment": 3,
+        "daemon": {"host": "127.0.0.1", "port": 18532, "user": "unused", "password": "unused"}
+    },
+
+    "tlsOptions": {"enabled": false, "serverKey": "", "serverCert": "", "ca": ""},
+
+    "ports": {
+        "3333": {
+            "diff": 0.001,
+            "tls": false,
+            "varDiff": {
+                "minDiff": 0.0002,
+                "maxDiff": 64,
+                "targetTime": 15,
+                "retargetTime": 60,
+                "variancePercent": 30
+            }
+        }
+    },
+    "_comment_ports": "Difficulty 1 is a target of 2^243 - 1 (stratum-pool's diff1). Keep minDiff >= 0.000123: below that the share target exceeds 2^256 and stratum-pool's mining.set_target encoding breaks. TCASH Testnet's PoW limit (2^251 - 1) is difficulty 1/256.",
+
+    "poolId": "main",
+
+    "daemons": [
+        {"host": "127.0.0.1", "port": 18532, "user": "unused", "password": "unused",
+         "_comment": "zebrad's [rpc] listen_addr (TCASH Testnet default port 18532), with enable_cookie_auth = false; keep it on localhost"}
+    ],
+
+    "p2p": {"enabled": false, "host": "127.0.0.1", "port": 18533, "disableTransactions": true},
+
+    "mposMode": {"enabled": false, "host": "127.0.0.1", "port": 3306, "user": "", "password": "",
+        "database": "", "checkPassword": true, "autoCreateWorker": false}
+}

@@ -1,0 +1,122 @@
+[package]
+name = "zebra-consensus"
+version = "20.0.0"
+authors.workspace = true
+description = "Implementation of Zcash consensus checks"
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# Disable bench auto-discovery so `benches/common.rs` is only compiled when
+# explicitly imported via `mod common;` from a bench.
+autobenches = false
+
+readme = "../README.md"
+homepage.workspace = true
+# crates.io is limited to 5 keywords and categories
+keywords.workspace = true
+# Must be one of <https://crates.io/category_slugs>
+categories = ["asynchronous", "cryptography::cryptocurrencies"]
+
+[features]
+default = []
+
+# Production features that activate extra dependencies, or extra features in dependencies
+
+progress-bar = [
+    "howudoin",
+    "zebra-state/progress-bar",
+]
+
+# Test-only features
+proptest-impl = ["proptest", "proptest-derive", "zebra-chain/proptest-impl", "zebra-state/proptest-impl"]
+
+# Exposes `block` (equihash + block::check) to fuzz harnesses; private in normal builds.
+fuzzing = []
+
+[dependencies]
+blake2b_simd = { workspace = true }
+bellman = { workspace = true }
+bls12_381 = { workspace = true }
+groth16 = { workspace = true }
+halo2 = { workspace = true }
+rand = { workspace = true }
+rayon = { workspace = true }
+sinsemilla = { workspace = true }
+
+chrono = { workspace = true }
+lazy_static = { workspace = true }
+once_cell = { workspace = true }
+serde = { workspace = true, features = ["serde_derive"] }
+futures = { workspace = true }
+futures-util = { workspace = true }
+metrics = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["time", "sync", "tracing", "rt-multi-thread"] }
+tower = { workspace = true, features = ["timeout", "util", "buffer"] }
+tracing = { workspace = true }
+derive-getters = { workspace = true, features = ["auto_copy_getters"] }
+
+sapling-crypto = { workspace = true, features = ["multicore"]}
+orchard.workspace = true
+
+zcash_primitives.workspace = true
+zcash_proofs = { workspace = true, features = ["multicore", "bundled-prover"] }
+zcash_transparent = { workspace = true }
+zcash_script = { workspace = true }
+
+tower-fallback = { path = "../tower-fallback/", version = "0.2.44" }
+tower-batch-control = { path = "../tower-batch-control/", version = "2.0.0" }
+
+zebra-script = { path = "../zebra-script", version = "16.0.0" }
+zebra-state = { path = "../zebra-state", version = "18.0.0" }
+zebra-node-services = { path = "../zebra-node-services", version = "15.0.0" }
+zebra-chain = { path = "../zebra-chain", version = "16.1.0" }
+
+zcash_protocol.workspace = true
+
+# prod feature progress-bar
+howudoin = { workspace = true, optional = true }
+
+# Test-only dependencies
+proptest = { workspace = true, optional = true }
+proptest-derive = { workspace = true, optional = true }
+
+[dev-dependencies]
+color-eyre = { workspace = true }
+jubjub = { workspace = true }
+
+hex = { workspace = true }
+nonempty = { workspace = true }
+proptest = { workspace = true }
+proptest-derive = { workspace = true }
+spandoc = { workspace = true }
+sinsemilla = { workspace = true, features = ["test-dependencies"] }
+
+tokio = { workspace = true, features = ["full", "tracing", "test-util"] }
+tower = { workspace = true, features = ["limit"] }
+
+zebra-state = { path = "../zebra-state", features = ["proptest-impl"] }
+zebra-chain = { path = "../zebra-chain", features = ["proptest-impl"] }
+zebra-test = { path = "../zebra-test/" }
+
+criterion = { workspace = true, features = ["html_reports"] }
+
+# TCASH: a fixed-fee rule builds an underpaying PQ3 transfer (PLAN P26 (1) test).
+zcash_primitives = { workspace = true, features = ["non-standard-fees"] }
+
+[[bench]]
+name = "groth16"
+harness = false
+
+[[bench]]
+name = "halo2"
+harness = false
+
+[[bench]]
+name = "sapling"
+harness = false
+
+[lints]
+workspace = true

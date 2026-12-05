@@ -1,0 +1,9 @@
+# Build context of docker/tcash-node/Dockerfile (the repository root): only what the image needs.
+*
+!zebra
+!librustzcash
+!tools/tcash-keygen
+!docker/tcash-node/entrypoint.sh
+!docker/tcash-node/healthcheck.sh
+**/target
+**/.git

@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Launcher: `python3 -I tcash-faucet [--env-file FILE]` (infra/faucet/README.md).
+
+Adds this file's directory (which holds the `tcash_faucet` package) to the import path explicitly,
+since `-I` leaves the script's directory out of it.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from tcash_faucet.__main__ import main  # noqa: E402
+
+sys.exit(main())

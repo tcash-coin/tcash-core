@@ -1,0 +1,203 @@
+commit: 145cf342f docs: Make the Linux verification comparison locale-independent
+machine: Linux 7.2.15-1-omarchy x86_64, 16 CPUs, 14 GB RAM
+kernel: 7.2.15-1-omarchy
+packages: clang 23.1.3-4 protobuf 36.1-1 rustup 1.29.3 (rustup.rs installer, not pacman)
+nextest: cargo-nextest 0.9.152 (26ebeda79 2026-11-13)
+deviations: CARGO_BUILD_JOBS=6 (14 GiB RAM); step 4 NEXTEST_TEST_THREADS=8 (guide: 2*nproc=32; 8 = ci profile default); bundled RocksDB per Arch instructions
+== 1-check-deps.log
+OK: all librustzcash crates in zebra/Cargo.lock come from librustzcash/
+== 2-librustzcash.log
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+test result: ok. 169 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.97s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.78s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.67s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s
+test result: ok. 289 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.08s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 63.58s
+test result: ok. 2 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 15.68s
+test result: ok. 31 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 6.15s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.92s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.57s
+test result: ok. 627 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 327.42s
+test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.13s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.94s
+== 3-equihash-x86.log
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 31 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 5.04s
+== 4-zebra-full.log
+     Summary [ 111.914s] 2290 tests run: 2290 passed, 44 skipped
+== 5-zebrad-release.log
+error: test run failed
+        FAIL [   0.056s] (487/581) zebrad::zebrad-tests integration::database::restores_non_finalized_state_and_commits_new_blocks
+        FAIL [   0.137s] (573/581) zebrad::zebrad-tests unit::config::non_blocking_logger
+        FAIL [   0.142s] (341/581) zebrad components::sync::tests::vectors::sync_block_lookahead_drop
+        FAIL [   0.144s] (577/581) zebrad::zebrad-tests unit::end_of_support::end_of_support_is_checked_at_start
+        FAIL [   0.146s] (344/581) zebrad components::sync::tests::vectors::sync_block_too_high_obtain_tips
+        FAIL [   0.147s] (348/581) zebrad components::sync::tests::vectors::sync_singleton_extend_tips_ok
+        FAIL [   0.149s] (349/581) zebrad components::sync::tests::vectors::sync_obtain_tips_downloads_queued_blocks
+        FAIL [   0.150s] (347/581) zebrad components::sync::tests::vectors::sync_blocks_ok
+        FAIL [   0.157s] (345/581) zebrad components::sync::tests::vectors::sync_block_too_high_extend_tips
+        FAIL [   0.158s] (355/581) zebrad components::sync::tests::vectors::sync_singleton_obtain_tips_ok
+        FAIL [   0.162s] (564/581) zebrad::zebrad-tests unit::config::ephemeral_existing_directory
+        FAIL [   0.163s] (346/581) zebrad components::sync::tests::vectors::sync_blocks_duplicate_hashes_ok
+        FAIL [   0.164s] (565/581) zebrad::zebrad-tests unit::config::misconfigured_ephemeral_missing_directory
+        FAIL [   0.166s] (494/581) zebrad::zebrad-tests integration::network::zebra_zcash_listener_conflict
+        FAIL [   0.166s] (559/581) zebrad::zebrad-tests unit::config::config_load_defaults
+        FAIL [   0.166s] (566/581) zebrad::zebrad-tests unit::config::misconfigured_ephemeral_existing_directory
+        FAIL [   0.168s] (488/581) zebrad::zebrad-tests integration::database::new_state_format
+        FAIL [   0.173s] (491/581) zebrad::zebrad-tests integration::database::update_state_format
+        FAIL [   0.174s] (490/581) zebrad::zebrad-tests integration::database::downgrade_state_format
+        FAIL [   0.176s] (489/581) zebrad::zebrad-tests integration::database::delete_old_databases
+        FAIL [   0.178s] (352/581) zebrad components::sync::tests::vectors::sync_extend_tips_retries_unanswered_tip
+        FAIL [   0.183s] ( 19/581) zebrad::zebrad-tests unit::config::persistent_mode_peer_cache
+        FAIL [   0.185s] (492/581) zebrad::zebrad-tests integration::database::zebra_state_conflict
+        FAIL [   0.186s] (567/581) zebrad::zebrad-tests unit::config::ephemeral_missing_directory
+        FAIL [   0.190s] (496/581) zebrad::zebrad-tests integration::regtest::block_template_includes_mempool_transactions_in_dependency_order
+        FAIL [   0.191s] (495/581) zebrad::zebrad-tests integration::network::zebra_rpc_conflict
+        FAIL [   0.193s] (493/581) zebrad::zebrad-tests integration::network::zebra_metrics_conflict
+        FAIL [   0.195s] (535/581) zebrad::zebrad-tests unit::cli::external_address
+        FAIL [   0.195s] (563/581) zebrad::zebrad-tests unit::config::config_tests
+        FAIL [   0.199s] (526/581) zebrad::zebrad-tests integration::rpc::rpc_endpoint_static_credentials_require_password
+        FAIL [   0.200s] (540/581) zebrad::zebrad-tests unit::cli::start_no_args
+        FAIL [   0.203s] (521/581) zebrad::zebrad-tests integration::rpc::rpc_endpoint_single_thread
+        FAIL [   0.203s] (539/581) zebrad::zebrad-tests unit::cli::start_args
+        FAIL [   0.205s] (502/581) zebrad::zebrad-tests integration::regtest::nu7::lockbox_disbursement_above_the_pool_is_rejected
+        FAIL [   0.206s] (508/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_subsidy_and_funding_streams_across_activation
+        FAIL [   0.208s] (505/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_block_rules_at_activation
+        FAIL [   0.213s] (500/581) zebrad::zebrad-tests integration::regtest::getrawtransaction_confirmations_include_non_finalized_blocks
+        FAIL [   0.213s] (513/581) zebrad::zebrad-tests integration::regtest::regtest_block_templates_are_valid_block_submissions
+        FAIL [   0.216s] (503/581) zebrad::zebrad-tests integration::regtest::nu7::lockbox_disbursements_at_activation_and_p2pkh_funding_stream
+        FAIL [   0.216s] (520/581) zebrad::zebrad-tests integration::rpc::metrics_endpoint
+        FAIL [   0.217s] (524/581) zebrad::zebrad-tests integration::rpc::rpc_endpoint_static_credentials
+        FAIL [   0.218s] (517/581) zebrad::zebrad-tests integration::regtest::rejected_block_is_not_known_as_sent
+        FAIL [   0.219s] (499/581) zebrad::zebrad-tests integration::regtest::getblocktemplate_long_poll_returns_submit_old_false_on_new_tip
+        FAIL [   0.220s] (498/581) zebrad::zebrad-tests integration::regtest::forged_block_body_is_attributed_and_does_not_block_the_honest_body
+        FAIL [   0.225s] (507/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_nsm_mining_reorg_and_restart
+        FAIL [   0.226s] (497/581) zebrad::zebrad-tests integration::regtest::compact_relay::opted_in_nodes_use_compact_blocks_and_ordinary_peers_receive_full_blocks
+        FAIL [   0.228s] (510/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_sync_from_peer_across_activation
+        FAIL [   0.229s] (522/581) zebrad::zebrad-tests integration::rpc::rpc_endpoint_client_content_type
+        FAIL [   0.232s] (516/581) zebrad::zebrad-tests integration::regtest::rejected_block_does_not_reject_same_hash_block_children
+        FAIL [   0.232s] (523/581) zebrad::zebrad-tests integration::rpc::rpc_endpoint_parallel_threads
+        FAIL [   0.233s] (506/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_funding_streams_at_boundary_activation
+        FAIL [   0.233s] (512/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_v4_mempool_activation
+        FAIL [   0.234s] (501/581) zebrad::zebrad-tests integration::regtest::invalidate_and_reconsider_block
+        FAIL [   0.246s] (515/581) zebrad::zebrad-tests integration::regtest::regtest_coinbase
+        FAIL [   0.248s] ( 27/581) zebrad::zebrad-tests integration::network::synced_node_keeps_upstream_peer_connected
+        FAIL [   0.252s] (519/581) zebrad::zebrad-tests integration::regtest::script_cache::mempool_verified_scripts_do_not_skip_block_checks
+        FAIL [   0.277s] (509/581) zebrad::zebrad-tests integration::regtest::nu7::nu7_stretched_first_halving
+        FAIL [   0.313s] (560/581) zebrad::zebrad-tests unit::cli::zcash_networks_are_refused_without_the_feature
+        FAIL [   0.402s] (530/581) zebrad::zebrad-tests integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results
+        FAIL [   0.788s] (547/581) zebrad::zebrad-tests integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated
+        FAIL [  20.191s] (579/581) zebrad::zebrad-tests unit::config::persistent_mode_state_cache
+     Summary [  52.735s] 581 tests run: 516 passed, 65 failed, 44 skipped
+    test components::sync::tests::vectors::sync_block_lookahead_drop ... FAILED
+    test components::sync::tests::vectors::sync_blocks_duplicate_hashes_ok ... FAILED
+    test components::sync::tests::vectors::sync_blocks_ok ... FAILED
+    test components::sync::tests::vectors::sync_block_too_high_extend_tips ... FAILED
+    test components::sync::tests::vectors::sync_block_too_high_obtain_tips ... FAILED
+    test components::sync::tests::vectors::sync_extend_tips_retries_unanswered_tip ... FAILED
+    test components::sync::tests::vectors::sync_obtain_tips_downloads_queued_blocks ... FAILED
+    test components::sync::tests::vectors::sync_singleton_extend_tips_ok ... FAILED
+    test components::sync::tests::vectors::sync_singleton_obtain_tips_ok ... FAILED
+    test integration::database::delete_old_databases ... FAILED
+    test integration::database::downgrade_state_format ... FAILED
+    test integration::database::new_state_format ... FAILED
+    test integration::database::restores_non_finalized_state_and_commits_new_blocks ... FAILED
+    test integration::database::update_state_format ... FAILED
+    test integration::database::zebra_state_conflict ... FAILED
+    test integration::network::disconnects_from_misbehaving_peers ... FAILED
+    test integration::network::live_mainnet_peer_handshake ... FAILED
+    test integration::network::synced_node_keeps_upstream_peer_connected ... FAILED
+    test integration::network::zebra_metrics_conflict ... FAILED
+    test integration::network::zebra_rpc_conflict ... FAILED
+    test integration::network::zebra_zcash_listener_conflict ... FAILED
+    test integration::regtest::block_template_includes_mempool_transactions_in_dependency_order ... FAILED
+    test integration::regtest::compact_relay::opted_in_nodes_use_compact_blocks_and_ordinary_peers_receive_full_blocks ... FAILED
+    test integration::regtest::forged_block_body_is_attributed_and_does_not_block_the_honest_body ... FAILED
+    test integration::regtest::getblocktemplate_long_poll_returns_submit_old_false_on_new_tip ... FAILED
+    test integration::regtest::getrawtransaction_confirmations_include_non_finalized_blocks ... FAILED
+    test integration::regtest::invalidate_and_reconsider_block ... FAILED
+    test integration::regtest::nu7::lockbox_disbursement_above_the_pool_is_rejected ... FAILED
+    test integration::regtest::nu7::lockbox_disbursements_at_activation_and_p2pkh_funding_stream ... FAILED
+    test integration::regtest::nu7::nu7_block_rules_at_activation ... FAILED
+    test integration::regtest::nu7::nu7_funding_streams_at_boundary_activation ... FAILED
+    test integration::regtest::nu7::nu7_nsm_mining_reorg_and_restart ... FAILED
+    test integration::regtest::nu7::nu7_stretched_first_halving ... FAILED
+    test integration::regtest::nu7::nu7_subsidy_and_funding_streams_across_activation ... FAILED
+    test integration::regtest::nu7::nu7_sync_from_peer_across_activation ... FAILED
+    test integration::regtest::nu7::nu7_v4_mempool_activation ... FAILED
+    test integration::regtest::regtest_block_templates_are_valid_block_submissions ... FAILED
+    test integration::regtest::regtest_coinbase ... FAILED
+    test integration::regtest::rejected_block_does_not_reject_same_hash_block_children ... FAILED
+    test integration::regtest::rejected_block_is_not_known_as_sent ... FAILED
+    test integration::regtest::script_cache::mempool_verified_scripts_do_not_skip_block_checks ... FAILED
+    test integration::rpc::metrics_endpoint ... FAILED
+    test integration::rpc::rpc_endpoint_client_content_type ... FAILED
+    test integration::rpc::rpc_endpoint_parallel_threads ... FAILED
+    test integration::rpc::rpc_endpoint_single_thread ... FAILED
+    test integration::rpc::rpc_endpoint_static_credentials ... FAILED
+    test integration::rpc::rpc_endpoint_static_credentials_require_password ... FAILED
+    test integration::sync::restart_stop_at_height ... FAILED
+    test integration::sync::sync_one_checkpoint_mainnet ... FAILED
+    test integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results ... FAILED
+    test integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.04s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.12s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.14s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.15s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.16s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.17s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.18s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.19s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.20s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.21s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.22s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.23s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.24s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.25s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.27s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.37s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.76s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 20.16s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out; finished in 0.12s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out; finished in 0.13s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out; finished in 0.14s
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 482 filtered out; finished in 0.15s
+    test unit::cli::external_address ... FAILED
+    test unit::cli::start_args ... FAILED
+    test unit::cli::start_no_args ... FAILED
+    test unit::cli::zcash_networks_are_refused_without_the_feature ... FAILED
+    test unit::config::config_load_defaults ... FAILED
+    test unit::config::config_tests ... FAILED
+    test unit::config::ephemeral_existing_directory ... FAILED
+    test unit::config::ephemeral_missing_directory ... FAILED
+    test unit::config::misconfigured_ephemeral_existing_directory ... FAILED
+    test unit::config::misconfigured_ephemeral_missing_directory ... FAILED
+    test unit::config::non_blocking_logger ... FAILED
+    test unit::config::persistent_mode_peer_cache ... FAILED
+    test unit::config::persistent_mode_state_cache ... FAILED
+    test unit::end_of_support::end_of_support_is_checked_at_start ... FAILED
+== 6-pow.log
+     Summary [   2.328s] 11 tests run: 11 passed, 395 skipped
+== 7-miner.log
+     Summary [  37.719s] 1 test run: 1 passed, 624 skipped

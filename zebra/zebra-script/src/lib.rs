@@ -1,0 +1,637 @@
+//! Zebra transparent script verification with the Rust `zcash_script` interpreter.
+#![doc(html_favicon_url = "https://zfnd.org/wp-content/uploads/2022/03/zebra-favicon-128.png")]
+#![doc(html_logo_url = "https://zfnd.org/wp-content/uploads/2022/03/zebra-icon.png")]
+#![doc(html_root_url = "https://docs.rs/zebra_script")]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests;
+
+use core::fmt;
+use std::{io, sync::Arc};
+
+use thiserror::Error;
+
+use zcash_script::{
+    interpreter::{CallbackTransactionSignatureChecker, Flags},
+    opcode::PossiblyBad,
+    script::{self, Evaluable as _},
+    Opcode,
+};
+use zcash_transparent::bundle as zp_transparent;
+use zebra_chain::{
+    parameters::{ConsensusBranchId, Network, NetworkUpgrade},
+    serialization::{sha256d, CompactSizeMessage, ZcashSerialize},
+    transaction::{HashType, SigHasher, UnminedTxId},
+    transparent,
+};
+
+/// Errors from transaction preparation and script verification.
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// script verification failed
+    ScriptInvalid,
+    /// input index out of bounds
+    TxIndex,
+    /// tx is a coinbase transaction and should not be verified
+    TxCoinbase,
+    /// The interpreter rejected a script component.
+    Interpreter {
+        /// The component that failed.
+        component: script::ComponentType,
+        /// The interpreter error.
+        #[source]
+        error: script::Error,
+    },
+    /// transaction is invalid according to zebra_chain (not a zcash_script error)
+    TxInvalid(#[from] zebra_chain::Error),
+    /// TCASH: a post-quantum transparent (PQ3) input does not validly spend its output
+    /// (PLAN-PQ3-SPEC §3 rule 6).
+    PqSpend {
+        /// The index of the input among the transaction's PQ3 inputs.
+        pq_input_index: usize,
+        /// Why the spend is invalid.
+        error: zcash_transparent::pq::SpendError,
+    },
+    /// TCASH: the output spent by a PQ3 input is missing, or the transaction has no PQ3 input
+    /// at the index.
+    PqTxIndex,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&match self {
+            Error::ScriptInvalid => "script verification failed".to_owned(),
+            Error::TxIndex => "input index out of bounds".to_owned(),
+            Error::TxCoinbase => {
+                "tx is a coinbase transaction and should not be verified".to_owned()
+            }
+            Error::Interpreter { component, error } => {
+                format!("{component:?} script failed: {error}")
+            }
+            Error::TxInvalid(e) => format!("tx is invalid: {e}"),
+            Error::PqSpend {
+                pq_input_index,
+                error,
+            } => format!("PQ3 input {pq_input_index} is invalid: {error}"),
+            Error::PqTxIndex => "PQ3 input or its spent output is missing".to_owned(),
+        })
+    }
+}
+
+/// A preprocessed Transaction which can be used to verify scripts within said
+/// Transaction.
+#[derive(Debug)]
+pub struct CachedFfiTransaction {
+    /// The deserialized Zebra transaction.
+    ///
+    /// This field is private so that `transaction`, and `all_previous_outputs` always match.
+    transaction: Arc<zebra_chain::transaction::Transaction>,
+
+    /// The outputs from previous transactions that match each input in the transaction
+    /// being verified.
+    all_previous_outputs: Arc<Vec<transparent::Output>>,
+
+    /// The sighasher context to use to compute sighashes.
+    ///
+    /// TCASH: it also holds the outputs spent by the transaction's PQ3 inputs, which every
+    /// signature hash of a TCASH-format transaction commits to.
+    sighasher: SigHasher,
+
+    /// The commitment returned by [`Self::context_digest`], computed by [`Self::new`] when an
+    /// input script can pass verification.
+    context_digest: Option<[u8; 32]>,
+}
+
+impl CachedFfiTransaction {
+    /// Construct a `CachedFfiTransaction` from a `Transaction` and the outputs
+    /// from previous transactions that match each input in the transaction
+    /// being verified.
+    ///
+    /// Uses the Zcash consensus branch ID of `nu`, so V5+ TCASH transactions fail here. Code that
+    /// can run on any network must use [`CachedFfiTransaction::new_for_network`].
+    pub fn new(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        Self::with_branch_id(
+            transaction,
+            all_previous_outputs,
+            Arc::default(),
+            nu.branch_id(),
+        )
+    }
+
+    /// Construct a `CachedFfiTransaction` from a `Transaction` and the outputs from previous
+    /// transactions that match each input in the transaction being verified, computing
+    /// signature hashes under the consensus branch ID of `nu` on `network`.
+    ///
+    /// TCASH: on TCASH networks, signatures must commit to TCASH's branch ID.
+    pub fn new_for_network(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        network: &Network,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        Self::with_branch_id(
+            transaction,
+            all_previous_outputs,
+            Arc::default(),
+            nu.branch_id_for(network),
+        )
+    }
+
+    /// Like [`CachedFfiTransaction::new_for_network`], with the outputs spent by the
+    /// transaction's TCASH post-quantum transparent (PQ3) inputs, in PQ3 input order.
+    ///
+    /// TCASH: every signature hash of a TCASH-format transaction, legacy, PQ3 and shielded,
+    /// commits to the PQ3 spent outputs (PLAN-PQ3-SPEC §5.3, I15), so the verifier must use this
+    /// constructor for transactions with PQ3 inputs. For other transactions `pq_spent_outputs`
+    /// is empty and the result is the same as [`CachedFfiTransaction::new_for_network`]'s.
+    pub fn new_for_network_with_pq_outputs(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<zcash_transparent::pq::TxOut>>,
+        network: &Network,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        Self::with_branch_id(
+            transaction,
+            all_previous_outputs,
+            pq_spent_outputs,
+            nu.branch_id_for(network),
+        )
+    }
+
+    /// Construct a `CachedFfiTransaction` that computes signature hashes under `branch_id`.
+    fn with_branch_id(
+        transaction: Arc<zebra_chain::transaction::Transaction>,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_spent_outputs: Arc<Vec<zcash_transparent::pq::TxOut>>,
+        branch_id: Option<ConsensusBranchId>,
+    ) -> Result<Self, Error> {
+        let sighasher = SigHasher::with_branch_id_and_pq_outputs(
+            &transaction,
+            branch_id,
+            all_previous_outputs.clone(),
+            pq_spent_outputs,
+        )?;
+        // `SigHasher::with_branch_id` has already rejected missing consensus branch IDs.
+        let branch_id = branch_id.ok_or(zebra_chain::Error::InvalidConsensusBranchId)?;
+        let mut cached = Self {
+            transaction,
+            all_previous_outputs,
+            sighasher,
+            context_digest: None,
+        };
+
+        // `is_valid` rejects every input of a coinbase transaction, or of a transaction whose
+        // spent outputs don't match its inputs, so there is no success to commit to.
+        if !cached.transaction.is_coinbase()
+            && !cached.vin().is_empty()
+            && cached.all_previous_outputs.len() == cached.vin().len()
+        {
+            let mut digest = sha256d::Writer::default();
+            if cached.write_context(branch_id, &mut digest).is_ok() {
+                cached.context_digest = Some(digest.finish());
+            }
+        }
+
+        Ok(cached)
+    }
+
+    /// Returns the transparent inputs of this transaction, borrowed from the underlying
+    /// `zcash_primitives` transaction.
+    fn vin(&self) -> &[zp_transparent::TxIn<zp_transparent::Authorized>] {
+        self.transaction
+            .transparent_bundle()
+            .map(|bundle| bundle.vin.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of transparent outputs of this transaction, read from the underlying
+    /// `zcash_primitives` transaction.
+    ///
+    /// `Transaction::outputs()` rebuilds and converts the whole output vector, which is far too
+    /// expensive for the per-signature-check sighash callback.
+    fn vout_len(&self) -> usize {
+        self.transaction
+            .transparent_bundle()
+            .map_or(0, |bundle| bundle.vout.len())
+    }
+
+    /// Returns the outputs from previous transactions that match each input in the transaction
+    /// being verified.
+    pub fn all_previous_outputs(&self) -> &Vec<transparent::Output> {
+        &self.all_previous_outputs
+    }
+
+    /// Return the sighasher being used for this transaction.
+    pub fn sighasher(&self) -> &SigHasher {
+        &self.sighasher
+    }
+
+    /// Returns a commitment to everything [`Self::is_valid`] reads except the input index.
+    ///
+    /// It commits to the transaction's [`UnminedTxId`], whose legacy hash or authorizing data
+    /// digest covers every signature script, to the consensus branch ID that sighashes are
+    /// computed under, and to the number of spent outputs and each one's value and length-prefixed
+    /// `scriptPubKey`, in input order. The script verification flags are fixed, so they need no
+    /// commitment. Callers can remember a successful [`Self::is_valid`] under this digest and the
+    /// input index.
+    ///
+    /// [`Self::new`] computes the digest alongside the sighash precomputation, so this only copies
+    /// it. It is `None` for coinbase transactions, transactions without transparent inputs, spent
+    /// outputs that don't match the inputs one to one, and spent outputs too large to encode.
+    pub fn context_digest(&self) -> Option<[u8; 32]> {
+        self.context_digest
+    }
+
+    /// Writes the verification context that [`Self::context_digest`] commits to, with sighashes
+    /// computed under `branch_id`.
+    ///
+    /// Every field is fixed-size or length-prefixed, so different contexts never write the same
+    /// bytes.
+    fn write_context(
+        &self,
+        branch_id: ConsensusBranchId,
+        mut writer: impl io::Write,
+    ) -> io::Result<()> {
+        match self.transaction.unmined_id() {
+            UnminedTxId::Legacy(id) => {
+                writer.write_all(&[0])?;
+                writer.write_all(&id.0)?;
+            }
+            UnminedTxId::Witnessed(id) => {
+                writer.write_all(&[1])?;
+                writer.write_all(&id.as_bytes())?;
+            }
+        }
+        writer.write_all(&u32::from(branch_id).to_le_bytes())?;
+        CompactSizeMessage::try_from(self.all_previous_outputs.len())?
+            .zcash_serialize(&mut writer)?;
+        for output in self.all_previous_outputs.iter() {
+            output.zcash_serialize(&mut writer)?;
+        }
+        // TCASH: the legacy signature hashes of a TCASH-format transaction also commit to the
+        // outputs spent by its PQ3 inputs (PLAN-PQ3-SPEC §5.3, I15). Written only when there
+        // are any, so the context of every other transaction is unchanged. Each PQ3 output has
+        // a fixed length, and the count prefix keeps contexts distinct.
+        let pq_spent_outputs = self.sighasher.pq_spent_outputs();
+        if !pq_spent_outputs.is_empty() {
+            CompactSizeMessage::try_from(pq_spent_outputs.len())?.zcash_serialize(&mut writer)?;
+            for output in pq_spent_outputs {
+                output.write(&mut writer)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// TCASH: returns the number of post-quantum transparent (PQ3) inputs of this transaction.
+    pub fn pq_input_count(&self) -> usize {
+        self.transaction
+            .pq_bundle()
+            .map_or(0, |bundle| bundle.vin().len())
+    }
+
+    /// TCASH: verifies that the post-quantum transparent (PQ3) input at `pq_input_index`
+    /// validly spends its output (PLAN-PQ3-SPEC §3 rule 6): the same algorithm, a public key
+    /// that hashes to the output's key hash, hash type `SIGHASH_ALL`, and a valid SLH-DSA
+    /// signature over the input's signature hash, which commits to the transaction's branch ID,
+    /// every input's amount and every output (§5.3).
+    pub fn verify_pq_input(&self, pq_input_index: usize) -> Result<(), Error> {
+        let txin = self
+            .transaction
+            .pq_bundle()
+            .and_then(|bundle| bundle.vin().get(pq_input_index))
+            .ok_or(Error::PqTxIndex)?;
+        let spent = self
+            .sighasher
+            .pq_spent_outputs()
+            .get(pq_input_index)
+            .filter(|_| self.sighasher.pq_spent_outputs().len() == self.pq_input_count())
+            .ok_or(Error::PqTxIndex)?;
+        let sighash = self
+            .sighasher
+            .pq_sighash(pq_input_index)
+            .ok_or(Error::PqTxIndex)?;
+        let sighash: [u8; 32] = sighash.into();
+        zcash_transparent::pq::verify_spend(txin, spent, &sighash).map_err(|error| Error::PqSpend {
+            pq_input_index,
+            error,
+        })
+    }
+
+    /// Returns the total number of P2SH sigops across all inputs of this transaction.
+    ///
+    /// Mirrors zcashd's [`GetP2SHSigOpCount()`].
+    ///
+    /// For each P2SH input (where the spent `scriptPubKey` is P2SH), the redeem script (the last
+    /// data push in the `scriptSig`) is parsed in "accurate" mode and its sigops are counted.
+    /// Coinbase inputs contribute zero.
+    ///
+    /// This must be included in the block-wide `MAX_BLOCK_SIGOPS` total to match zcashd's consensus
+    /// behavior.
+    ///
+    /// [`GetP2SHSigOpCount()`]: https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L840-L852
+    pub fn p2sh_sigops(&self) -> u32 {
+        p2sh_sigop_count(&self.transaction, &self.all_previous_outputs)
+    }
+
+    /// Verify if the script in the input at `input_index` of a transaction correctly spends the
+    /// matching [`transparent::Output`] it refers to.
+    #[allow(clippy::unwrap_in_result)]
+    pub fn is_valid(&self, input_index: usize) -> Result<(), Error> {
+        let previous_output = self
+            .all_previous_outputs
+            .get(input_index)
+            .filter(|_| self.all_previous_outputs.len() == self.vin().len())
+            .ok_or(Error::TxIndex)?
+            .clone();
+
+        let transparent::Output {
+            value: _,
+            lock_script,
+        } = previous_output;
+        let script_pub_key: &[u8] = lock_script.as_raw_bytes();
+
+        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+
+        let lock_time = self.transaction.raw_lock_time();
+        let txin = self.vin().get(input_index).ok_or(Error::TxIndex)?;
+        let is_final = txin.sequence() == u32::MAX;
+
+        if *txin.prevout() == zp_transparent::OutPoint::NULL {
+            Err(Error::TxCoinbase)?;
+        }
+
+        let signature_script: &[u8] = &txin.script_sig().0 .0;
+
+        let script =
+            script::Raw::from_raw_parts(signature_script.to_vec(), script_pub_key.to_vec());
+
+        // Returning `None` fails only this signature check, like zcashd's `CheckSig`: the
+        // interpreter pushes false, which later opcodes such as `OP_NOT` may consume.
+        let calculate_sighash =
+            |script_code: &script::Code, hash_type: &zcash_script::signature::HashType| {
+                // For v5+ transactions: reject undefined hash_type values,
+                // matching zcashd's SighashType::parse behavior.
+                // Valid values: {0x01, 0x02, 0x03, 0x81, 0x82, 0x83}.
+                if self.transaction.version() >= 5 {
+                    let valid_v5_types: &[i32] = &[0x01, 0x02, 0x03, 0x81, 0x82, 0x83];
+                    if !valid_v5_types.contains(&hash_type.raw_bits()) {
+                        return None;
+                    }
+                }
+
+                // For v5+ transactions: reject SIGHASH_SINGLE when there is
+                // no corresponding output (an output at the same index as
+                // the input being verified). ZIP-244 §S.2a marks this as a
+                // consensus failure; zcashd throws in `SignatureHash` and
+                // `CheckSig` catches the exception to fail the script.
+                if self.transaction.version() >= 5
+                    && hash_type.signed_outputs() == zcash_script::signature::SignedOutputs::Single
+                    && input_index >= self.vout_len()
+                {
+                    return None;
+                }
+
+                let script_code_vec = script_code.0.clone();
+
+                // For pre-v5 (v4) transactions: zcashd serializes the raw
+                // hash_type byte into the sighash preimage (only masking with
+                // 0x1f for selection logic). Use the raw byte to match.
+                if self.transaction.version() < 5 {
+                    let raw_byte = hash_type.raw_bits() as u8;
+                    return Some(
+                        self.sighasher()
+                            .sighash_v4_raw(raw_byte, Some((input_index, script_code_vec)))
+                            .0,
+                    );
+                }
+
+                let mut our_hash_type = match hash_type.signed_outputs() {
+                    zcash_script::signature::SignedOutputs::All => HashType::ALL,
+                    zcash_script::signature::SignedOutputs::Single => HashType::SINGLE,
+                    zcash_script::signature::SignedOutputs::None => HashType::NONE,
+                };
+                if hash_type.anyone_can_pay() {
+                    our_hash_type |= HashType::ANYONECANPAY;
+                }
+                Some(
+                    self.sighasher()
+                        .sighash(our_hash_type, Some((input_index, script_code_vec)))
+                        .0,
+                )
+            };
+        let checker = CallbackTransactionSignatureChecker {
+            sighash: &calculate_sighash,
+            lock_time: i64::from(lock_time),
+            is_final,
+        };
+        match script.eval(flags, &checker) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::ScriptInvalid),
+            Err((component, error)) => Err(Error::Interpreter { component, error }),
+        }
+    }
+}
+
+/// Trait for counting the number of transparent signature operations in the transparent inputs and
+/// outputs of a transaction.
+///
+/// Mirrors zcashd's [`GetLegacySigOpCount()`].
+///
+/// All transparent inputs are included, including the coinbase input script. zcashd charges
+/// coinbase `scriptSig` sigops against the block `MAX_BLOCK_SIGOPS` limit, so Zebra must do the
+/// same to avoid a consensus split.
+///
+/// [`GetLegacySigOpCount()`]: https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L826-L836
+pub trait Sigops {
+    /// Returns the number of transparent signature operations in the
+    /// transparent inputs and outputs of the given transaction.
+    fn sigops(&self) -> u32 {
+        self.scripts()
+            .iter()
+            .map(|script| legacy_sigop_count(script))
+            .sum()
+    }
+
+    /// Returns the input and output scripts in the transaction as owned byte vectors.
+    ///
+    /// For consensus sigop accounting, this must include the coinbase input
+    /// script (height prefix followed by extra data), matching zcashd's
+    /// `GetLegacySigOpCount()`.
+    fn scripts(&self) -> Vec<Vec<u8>>;
+}
+
+impl Sigops for zebra_chain::transaction::Transaction {
+    fn scripts(&self) -> Vec<Vec<u8>> {
+        let mut scripts: Vec<Vec<u8>> = self
+            .inputs()
+            .into_iter()
+            .map(|input| match &input {
+                transparent::Input::PrevOut { unlock_script, .. } => {
+                    unlock_script.as_raw_bytes().to_vec()
+                }
+                // Coinbase scriptSig = encoded height || extra data, which must be reconstructed
+                // for sigop counting. `coinbase_script()` round-trips through
+                // `write_coinbase_height`, which only fails when called on a malformed in-memory
+                // genesis coinbase. Any coinbase that was successfully deserialized round-trips
+                // cleanly, so this `expect` cannot fire on validation paths.
+                transparent::Input::Coinbase { .. } => input
+                    .coinbase_script()
+                    .expect("coinbase_script reconstructs from a deserialized coinbase input"),
+            })
+            .collect();
+
+        scripts.extend(
+            self.outputs()
+                .into_iter()
+                .map(|o| o.lock_script.as_raw_bytes().to_vec()),
+        );
+
+        scripts
+    }
+}
+
+impl Sigops for zebra_chain::transaction::UnminedTx {
+    fn scripts(&self) -> Vec<Vec<u8>> {
+        self.transaction.scripts()
+    }
+}
+
+impl Sigops for CachedFfiTransaction {
+    fn scripts(&self) -> Vec<Vec<u8>> {
+        self.transaction.scripts()
+    }
+}
+
+impl Sigops for zcash_primitives::transaction::Transaction {
+    fn scripts(&self) -> Vec<Vec<u8>> {
+        self.transparent_bundle()
+            .into_iter()
+            .flat_map(|bundle| {
+                // `zcash_primitives` stores the coinbase input's full serialized scriptSig (height
+                // prefix + extra data) in the synthesized input's script_sig, so it is included
+                // as-is for sigop counting.
+                bundle
+                    .vin
+                    .iter()
+                    .map(|i| i.script_sig().0 .0.clone())
+                    .chain(bundle.vout.iter().map(|o| o.script_pubkey().0 .0.clone()))
+            })
+            .collect()
+    }
+}
+
+/// Counts the signature operations in `script` like zcashd's `CScript::GetSigOpCount(false)`.
+///
+/// Output scripts can contain pushes larger than the 520-byte execution limit, because creating an
+/// output never executes its script. zcashd keeps counting after such a push, and so does
+/// `zcash_script` from version 0.6.1, which is why Zebra requires at least that version.
+pub fn legacy_sigop_count(script: &[u8]) -> u32 {
+    script::Code(script.to_vec()).sig_op_count(false)
+}
+
+/// Extract the redeem script bytes from a P2SH scriptSig.
+///
+/// Mirrors zcashd's P2SH redeem-script extraction in
+/// [`CScript::GetSigOpCount(const CScript& scriptSig)`].
+///
+/// Iterates the scriptSig opcodes and returns the last successfully pushed data value. Returns
+/// `None` if any opcode fails to parse, OR if any opcode is not a push value (zcashd: `opcode >
+/// OP_16`). This matches zcashd's behavior of returning 0 P2SH sigops for malformed or
+/// non-push-only scriptSigs.
+///
+/// [`CScript::GetSigOpCount(const CScript& scriptSig)`]: https://github.com/zcash/zcash/blob/v6.11.0/src/script/script.cpp#L176-L199
+fn extract_p2sh_redeem_script(unlock_script: &transparent::Script) -> Option<Vec<u8>> {
+    let code = script::Code(unlock_script.as_raw_bytes().to_vec());
+    let mut last_push_data: Option<Vec<u8>> = None;
+    for opcode in code.parse() {
+        match opcode {
+            Ok(PossiblyBad::Good(Opcode::PushValue(pv))) => {
+                last_push_data = Some(pv.value());
+            }
+            // Non-push opcode (operation, control, or bad) or parse error: zcashd returns 0 sigops
+            // in this case. Match that behavior by discarding any data collected so far.
+            _ => return None,
+        }
+    }
+    last_push_data
+}
+
+/// Returns the P2SH sigop count for a single input.
+///
+/// `spent_output` must be the output spent by `input`.
+///
+/// Returns 0 for non-P2SH inputs, coinbase inputs, and P2SH inputs where no redeem script can be
+/// extracted from the scriptSig (mirroring zcashd's `CScript::GetSigOpCount(scriptSig)`, which
+/// returns 0 when the scriptSig is not push-only).
+///
+/// This is the per-input counting used by [`p2sh_sigop_count`] for the block-wide consensus sigop
+/// total, and by the mempool standardness gate that rejects high-sigop P2SH inputs before script
+/// verification.
+pub fn p2sh_input_sigop_count(
+    input: &transparent::Input,
+    spent_output: &transparent::Output,
+) -> u32 {
+    let unlock_script = match input {
+        transparent::Input::PrevOut { unlock_script, .. } => unlock_script,
+        transparent::Input::Coinbase { .. } => return 0,
+    };
+
+    let lock_code = script::Code(spent_output.lock_script.as_raw_bytes().to_vec());
+
+    if !lock_code.is_pay_to_script_hash() {
+        return 0;
+    }
+
+    let Some(redeemed_bytes) = extract_p2sh_redeem_script(unlock_script) else {
+        return 0;
+    };
+
+    // Count the redeem script's sigops in zcashd's "accurate" mode, matching
+    // `GetP2SHSigOpCount` -> `CScript::GetSigOpCount(scriptSig)` -> `subscript.GetSigOpCount(true)`.
+    // The redeem script is at most 520 bytes, so `zcash_script`'s execution push limit cannot stop
+    // this count early. Disabled opcodes, including OP_CODESEPARATOR, do not stop it either.
+    script::Code(redeemed_bytes).sig_op_count(true)
+}
+
+/// Returns the total number of P2SH sigops across all inputs of `tx`.
+///
+/// Mirrors zcashd's [`GetP2SHSigOpCount()`].
+///
+/// Coinbase transactions always return zero, matching zcashd's early-return for `tx.IsCoinBase()`.
+/// Callers are therefore permitted to pass an empty `spent_outputs` slice for coinbase transactions
+/// (which is what the block-verifier does, since coinbase inputs have no previous output).
+///
+/// # Correctness
+///
+/// For non-coinbase transactions, `spent_outputs.len()` must equal the number of transparent inputs
+/// in `tx`. If the lengths differ, `zip()` silently truncates the longer iterator, causing an
+/// incorrect (undercount) result.
+///
+/// [`GetP2SHSigOpCount()`]: https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L840-L852
+pub fn p2sh_sigop_count(
+    tx: &zebra_chain::transaction::Transaction,
+    spent_outputs: &[transparent::Output],
+) -> u32 {
+    if tx.is_coinbase() {
+        return 0;
+    }
+
+    debug_assert_eq!(
+        tx.inputs().len(),
+        spent_outputs.len(),
+        "spent_outputs must align with transaction inputs for non-coinbase txs"
+    );
+
+    tx.inputs()
+        .iter()
+        .zip(spent_outputs.iter())
+        .map(|(input, spent_output)| p2sh_input_sigop_count(input, spent_output))
+        .sum()
+}

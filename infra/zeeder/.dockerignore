@@ -1,0 +1,11 @@
+target/
+cache/
+**/*.rs.bk
+.env
+.github/
+.vscode/
+.idea/
+Dockerfile
+docker-compose.yml
+README.md
+task.md

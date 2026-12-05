@@ -1,0 +1,49 @@
+[package]
+name = "tcash-keygen"
+version = "0.1.0"
+description = "Offline key tool for TCASH: BIP 39 mnemonic, ZIP 32 account keys, unified, post-quantum (tcpq) and transparent addresses"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone: not part of the librustzcash or Zebra workspaces.
+[workspace]
+
+[dependencies]
+# librustzcash crates come from this repository (with the TCASH network identity), never crates.io.
+# `sapling` is deliberately not enabled: TCASH has no Sapling pool, so neither the UFVK nor the
+# unified address carries a Sapling item.
+zcash_keys = { path = "../../librustzcash/zcash_keys", default-features = false, features = [
+    "std",
+    "orchard",
+    "transparent-inputs",
+    "zeroize",
+] }
+zcash_protocol = { path = "../../librustzcash/components/zcash_protocol" }
+zcash_address = { path = "../../librustzcash/components/zcash_address" }
+transparent = { package = "zcash_transparent", path = "../../librustzcash/zcash_transparent", features = [
+    "transparent-inputs",
+] }
+# zip32 and bip0039 are not part of librustzcash; same versions as librustzcash's lockfile.
+zip32 = "0.3"
+# For `--print-pq-secret-key` only (same versions as librustzcash's lockfile; slh-dsa is pinned,
+# PINS.md): the PQ3 secret key is re-derived and checked against librustzcash's public key.
+slh-dsa = "=0.2.0-rc.5"
+blake2b_simd = "1"
+bip0039 = { version = "0.14", default-features = false, features = ["std"] }
+
+getrandom = "0.3"
+zeroize = { version = "1.8", features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+# Independent BIP 44 derivation for the transparent test vectors.
+bip32 = { version = "0.6", default-features = false, features = ["alloc", "secp256k1-ffi"] }
+secp256k1 = { version = "0.33", default-features = false, features = ["alloc"] }
+sha2 = "0.10"
+ripemd = "0.1"
+bs58 = { version = "0.5", features = ["check"] }

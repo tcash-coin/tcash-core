@@ -1,0 +1,23 @@
+[package]
+name = "tcash-testminer"
+version = "0.1.0"
+description = "Minimal ZIP 301 stratum test miner for TCASH pools (Equihash 200,9, configurable personalization)"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone: not part of the librustzcash or Zebra workspaces.
+[workspace]
+
+[dependencies]
+# This repository's equihash crate (TCASH's personalized tromp solver, CHANGES L1), with the solver
+# features Zebra's internal miner enables (zebra-chain `internal-miner`).
+equihash = { path = "../../librustzcash/components/equihash", features = ["solver", "unsafe-solver"] }
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.dev]
+# The Equihash solver is far too slow unoptimized; tests run it.
+opt-level = 3

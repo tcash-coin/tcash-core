@@ -1,0 +1,96 @@
+# TCASH CI (PLAN P8): full librustzcash and Zebra suites on Linux x86-64.
+#
+# Manual trigger only, to keep Actions minutes under control. Run it from the Actions tab
+# ("TCASH CI" → "Run workflow") or with `gh workflow run tcash-ci.yml --ref <branch>`.
+#
+# The upstream workflows under zebra/.github and librustzcash/.github do not run: GitHub only
+# reads workflows from the repository root.
+name: TCASH CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guards:
+    # Seconds, no build: the lockfile guard (audit FC-17, FC-32) and the shell checks.
+    name: Lockfile guard and script checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - name: Every crate from this repository; one version of each watched crate; every lockfile accounted for
+        run: tools/check-librustzcash-from-repo.sh
+      - name: Shell scripts parse
+        run: for f in tools/*.sh release/*.sh docker/tcash-node/*.sh; do bash -n "$f"; done
+      - name: tcash-node entrypoint tests
+        run: bash docker/tcash-node/test-entrypoint.sh && bash docker/tcash-node/audit_test-entrypoint-adversarial.sh
+
+  librustzcash:
+    name: librustzcash tests (x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: librustzcash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        # rustup is on the runner image; librustzcash/rust-toolchain.toml selects the version.
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Workspace tests (all features)
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+      - name: Equihash with the x86-64 native solver hash
+        # blake2b/native.rs is compiled and tested only on x86-64; the dev machines are ARM.
+        run: cargo test --release -p equihash --all-features --locked --no-fail-fast
+
+  zebra:
+    name: Zebra CI profile (x86-64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: zebra
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd #v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check Zebra builds librustzcash from this repository
+        working-directory: .
+        run: tools/check-librustzcash-from-repo.sh
+      - uses: actions-rust-lang/setup-rust-toolchain@46268bd060767258de96ed93c1251119784f2ab6 #v1.16.1
+        with:
+          toolchain: 1.100.0
+          cache-workspaces: zebra
+          cache-on-failure: true
+      - uses: taiki-e/install-action@65851e10cd6c377f11a60e600abc07cb08643468 #v2.79.3
+        with:
+          tool: cargo-nextest
+      - name: Install libclang, protoc and RocksDB
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang protobuf-compiler librocksdb-dev
+          echo "ROCKSDB_LIB_DIR=/usr/lib/" >> "$GITHUB_ENV"
+      - name: Unit and integration tests (upstream CI command)
+        # `zcash-networks` lets the test build start zebrad on Zcash networks (Z11); release
+        # builds never enable it.
+        run: |
+          echo "Running the tests on $(nproc) CPUs"
+          NEXTEST_TEST_THREADS=$((2 * $(nproc))) cargo nextest run --profile ci --locked --release --features default-release-binaries,zcash-networks --run-ignored=all --no-fail-fast
+      - name: zebrad tests without zcash-networks (release feature set, Z11)
+        # A release-feature zebrad refuses Zcash networks and defaults to TCASH Mainnet. The
+        # expected failures are exactly the zebrad tests that start zebrad on a Zcash network;
+        # compare with baseline/zebrad-without-zcash-networks-expected-failures.txt (see
+        # baseline/README.md). Informational: failures don't fail the job.
+        continue-on-error: true
+        run: cargo nextest run -p zebrad --locked --release --features default-release-binaries --profile ci --run-ignored=all --no-fail-fast
+      - name: Equihash tests with the internal miner (TCASH solutions on x86-64)
+        run: cargo nextest run -p zebra-chain --release --locked --features internal-miner -E 'test(equihash) | test(pow_personalization)'

@@ -1,0 +1,38 @@
+[Unit]
+Description=TCASH Testnet stats collector (https://tcash.one/api/testnet/stats.json)
+# Runs on the node VM itself and reads zebrad's RPC on 127.0.0.1 with the cookie (audit FA-08).
+Wants=network-online.target
+After=network-online.target zebrad.service
+
+[Service]
+# zebrad writes its cookie 0600, so the collector runs as zebrad. The sandbox below keeps
+# /var/lib/zebrad (the chain state) read-only for it; it can write only its own StateDirectory.
+User=zebrad
+Group=zebrad
+EnvironmentFile=/etc/tcash-stats/collector.env
+ExecStart=/usr/bin/python3 -I /usr/local/lib/tcash-stats/tcash-stats-collector.py
+Restart=on-failure
+RestartSec=15
+StateDirectory=tcash-stats
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

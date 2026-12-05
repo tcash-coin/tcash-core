@@ -1,0 +1,3 @@
+# Same toolchain as zebrad and tcash-keygen (zebra/rust-toolchain.toml).
+[toolchain]
+channel = "1.100.0"

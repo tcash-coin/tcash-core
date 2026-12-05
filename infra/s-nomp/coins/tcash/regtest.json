@@ -1,0 +1,13 @@
+{
+    "name": "tcash_regtest",
+    "symbol": "TCSH",
+    "algorithm": "equihash",
+    "parameters": {"N": 200, "K": 9, "personalization": "TcashPoW"},
+    "_comment": "For tests (tcash/e2e-regtest.sh). TCASH Regtest has PoW checks off in zebrad (disable_pow), so zebrad accepts the pool's (200, 9) TcashPoW blocks without checking them; the pool still checks every share with TcashPoW.",
+    "hasGetInfo": true,
+    "payFoundersReward": false,
+    "vFundingStreams": false,
+    "requireShielding": true,
+    "txfee": 0.0004,
+    "poolOptions": {"confirmations": 100}
+}

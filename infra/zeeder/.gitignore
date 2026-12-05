@@ -1,0 +1,6 @@
+/target
+.env
+cache/
+utils/
+docs/private/
+deploy/gcp/fleet.conf

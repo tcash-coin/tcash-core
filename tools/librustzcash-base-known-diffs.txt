@@ -1,0 +1,7 @@
+# name/relative-path entries where our librustzcash tree may differ from the published crate.
+# Each entry must be non-functional; reason required.
+f4jumble/src/lib.rs            # published 0.1.2 has an extra `use std::format;` inside #[cfg(test)] mod std_tests
+zcash_encoding/CHANGELOG.md    # unreleased "MSRV is now 1.89" note
+zcash_history/CHANGELOG.md     # unreleased "MSRV is now 1.89" note
+zcash_history/Cargo.toml.orig  # published uses `zcash_encoding = { version = "0.5", path = ... }`; ours uses `.workspace = true` (same 0.5.1)
+equihash/Cargo.toml.orig      # dev-dependency `rand` pinned to 0.8 (the published crate inherited 0.8 from its release workspace); tests only

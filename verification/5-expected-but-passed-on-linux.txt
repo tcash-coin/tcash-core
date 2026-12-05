@@ -1,0 +1,7 @@
+zebrad components::inbound::tests::real_peer_set::dropping_network_owner_stops_real_inbound_consumers
+zebrad::zebrad-tests unit::cli::generate_args
+zebrad::zebrad-tests unit::cli::generate_no_args
+zebrad::zebrad-tests unit::cli::help_args
+zebrad::zebrad-tests unit::cli::help_no_args
+zebrad::zebrad-tests unit::cli::version_args
+zebrad::zebrad-tests unit::cli::version_no_args

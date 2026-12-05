@@ -1,0 +1,475 @@
+# `published` builds pre-releases without deploying. `released` handles full
+# releases and pre-releases promoted to full releases.
+name: Release
+
+on:
+  release:
+    types: [published, released]
+
+permissions: {}
+
+concurrency:
+  # Serialize the complete release sequence across tags. Exact pin SHAs keep
+  # each roll deterministic, while the queue keeps older releases from
+  # finishing after newer releases and downgrading the fleet.
+  group: release
+  cancel-in-progress: false
+  queue: max
+
+env:
+  # The fleet pins and rolls this repository. Build jobs push here by digest.
+  HUB_IMAGE: docker.io/zfnd/zeeder
+  # The previous image name. It receives the same manifest, tags, signature
+  # and attestations until its announced retirement (issue #55), when this
+  # mirror and its steps are removed.
+  HUB_MIRROR: docker.io/zfnd/dnsseeder
+
+jobs:
+  preflight:
+    name: Validate release tag
+    # `published` reliably catches pre-releases created from drafts. Reserve
+    # `released` for stable releases and pre-releases promoted to stable.
+    if: >-
+      startsWith(github.event.release.tag_name, 'v') &&
+      (github.event.action == 'released' || github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against the Cargo.toml version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          manifest_version="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          if [ "${version}" != "${manifest_version}" ]; then
+            echo "::error::release tag ${RELEASE_TAG} does not match Cargo.toml version ${manifest_version}"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+  build-image:
+    name: Build image (${{ matrix.platform }})
+    needs: preflight
+    if: github.repository_owner == 'ZcashFoundation'
+    runs-on: ${{ matrix.runner }}
+    environment: release
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set SOURCE_DATE_EPOCH from the commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)" >> "$GITHUB_ENV"
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 #v6.2.0
+        with:
+          images: ${{ env.HUB_IMAGE }}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 #v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 #v4.4.1
+
+      # Pushed by digest only; the merge job tags the multi-arch manifest.
+      - name: Build and push by digest
+        id: docker_build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc #v7.4.0
+        with:
+          platforms: ${{ matrix.platform }}
+          context: .
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            SOURCE_DATE_EPOCH=${{ env.SOURCE_DATE_EPOCH }}
+          outputs: type=image,name=${{ env.HUB_IMAGE }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+          provenance: mode=max
+          sbom: true
+          no-cache: true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.docker_build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish multi-arch image
+    needs: [preflight, build-image]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.create.outputs.digest }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 #v8.0.2
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 #v6.2.0
+        with:
+          images: |
+            ${{ env.HUB_IMAGE }}
+            ${{ env.HUB_MIRROR }}
+          # Each release is tagged in both styles (`1.4.0` and `v1.4.0`): bare
+          # is the Docker norm, v-prefixed continues the existing tag line.
+          # `latest` is added automatically for stable semver, never for pre-releases.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{raw}}
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 #v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create manifest and push
+        id: create
+        working-directory: /tmp/digests
+        env:
+          DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The -t flags and the per-arch image refs expand to separate args.
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}") \
+            $(printf "${HUB_IMAGE}@sha256:%s " *)
+
+          docker buildx imagetools inspect "${HUB_IMAGE}:${VERSION}" \
+            --format '{{json .Manifest}}' | jq -r '.digest' | tee /tmp/digest.txt
+          echo "digest=$(cat /tmp/digest.txt)" >> "${GITHUB_OUTPUT}"
+
+          # Signing and pinning address both repositories by one digest, so a
+          # mirror that received a different manifest must stop the release.
+          mirror_digest="$(docker buildx imagetools inspect "${HUB_MIRROR}:${VERSION}" \
+            --format '{{json .Manifest}}' | jq -r '.digest')"
+          if [ "${mirror_digest}" != "$(cat /tmp/digest.txt)" ]; then
+            echo "::error::${HUB_MIRROR} digest ${mirror_digest} differs from ${HUB_IMAGE} digest $(cat /tmp/digest.txt)"
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.HUB_IMAGE }}
+          subject-digest: ${{ steps.create.outputs.digest }}
+          push-to-registry: true
+
+      # Attestations and signatures are stored in the image's own repository,
+      # so the mirror needs its own copies to verify on its own.
+      - name: Attest build provenance (mirror)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.HUB_MIRROR }}
+          subject-digest: ${{ steps.create.outputs.digest }}
+          push-to-registry: true
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the image with Cosign
+        env:
+          DIGEST: ${{ steps.create.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for image in "${HUB_IMAGE}" "${HUB_MIRROR}"; do
+            cosign sign --yes "${image}@${DIGEST}"
+          done
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.HUB_IMAGE }}@${{ steps.create.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.HUB_IMAGE }}
+          subject-digest: ${{ steps.create.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+
+      - name: Attest SBOM (mirror)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.HUB_MIRROR }}
+          subject-digest: ${{ steps.create.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true
+
+      - name: Verify release signatures
+        env:
+          DIGEST: ${{ steps.create.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          for image in "${HUB_IMAGE}" "${HUB_MIRROR}"; do
+            cosign verify "${image}@${DIGEST}" \
+              --certificate-identity-regexp="^https://github\\.com/${REPOSITORY}/\\.github/workflows/release\\.yml@" \
+              --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
+            gh attestation verify "oci://${image}@${DIGEST}" \
+              --repo "${REPOSITORY}" \
+              --signer-workflow "${REPOSITORY}/.github/workflows/release.yml"
+          done
+
+  pin-deploy:
+    name: Pin fleet image
+    needs: [preflight, publish-image, publish-binaries]
+    # Pre-releases publish every artifact but do not change desired state or
+    # touch the production fleet. Promotion emits `released` and enters this
+    # job only after both artifact publication paths succeed.
+    if: github.event.action == 'released'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      pin_sha: ${{ steps.pin.outputs.pin_sha }}
+    steps:
+      # Check out the default branch, not the release tag: the release event
+      # leaves a detached HEAD, and the IMAGE bump must land on top of main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          ref: main
+
+      # Publishing the release is the deploy decision, so the pin is committed
+      # rather than proposed. Its git history stays the deploy ledger, and a
+      # rollback is still a revert of this file followed by a roll.
+      - name: Commit the published digest
+        id: pin
+        env:
+          DIGEST: ${{ needs.publish-image.outputs.digest }}
+          HUB_IMAGE: ${{ env.HUB_IMAGE }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # main can move while the image builds, so rebase onto it rather than
+          # failing the push and skipping the deploy.
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            printf '%s@%s\n' "${HUB_IMAGE}" "${DIGEST}" > deploy/gcp/IMAGE
+
+            # A re-run, or a retry after a partial failure, finds the pin
+            # already correct. That is success, not "nothing to commit".
+            if git diff --quiet -- deploy/gcp/IMAGE; then
+              echo "already pinned to ${DIGEST}"
+              break
+            fi
+
+            git add deploy/gcp/IMAGE
+            git commit -m "deploy: pin fleet to zeeder ${VERSION}"
+            if git push origin HEAD:main; then
+              break
+            fi
+            [ "${attempt}" -lt 3 ] || { echo "::error::could not push the pin after 3 attempts"; exit 1; }
+            echo "push rejected, main moved; retrying"
+          done
+
+          # The deploy rolls this exact commit, so two overlapping releases
+          # cannot roll each other's digest.
+          echo "pin_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+  deploy:
+    name: Deploy seeders
+    needs: pin-deploy
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      # Stated rather than defaulted: this rolls the production fleet.
+      dry_run: false
+      ref: ${{ needs.pin-deploy.outputs.pin_sha }}
+
+  build-binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    # Attestation is generated in the same job that produces the binary so the
+    # provenance describes the actual build environment, not the publisher's.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          cache-on-failure: true
+
+      - name: Build and package zeeder
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          export SOURCE_DATE_EPOCH
+          # Keep build-host paths out of the binary.
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/zeeder --remap-path-prefix=${HOME}/.cargo=/cargo"
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
+          cargo build --locked --release
+
+          # Documented glibc floor for the pre-built binaries (Ubuntu 22.04+,
+          # Debian 12+, RHEL 9+). Bump together with docs/development.md.
+          MAX_GLIBC=2.34
+          # `|| floor=""` keeps pipefail from aborting before the explicit check.
+          floor=$(objdump -T target/release/zeeder | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1) || floor=""
+          if [ -z "${floor}" ]; then
+            echo "::error::could not parse glibc floor from zeeder"
+            exit 1
+          fi
+          echo "glibc floor: ${floor}"
+          if [ "$(printf '%s\n%s\n' "${floor}" "${MAX_GLIBC}" | sort -V | tail -1)" != "${MAX_GLIBC}" ]; then
+            echo "::error::glibc floor ${floor} exceeds documented ${MAX_GLIBC}"
+            exit 1
+          fi
+
+          stage="zeeder-${VERSION}-${TARGET}"
+          mkdir -p "dist/${stage}"
+          cp target/release/zeeder "dist/${stage}/zeeder"
+          cp LICENSE-APACHE LICENSE-MIT README.md "dist/${stage}/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@${SOURCE_DATE_EPOCH}" \
+            -cf - -C "dist/${stage}" zeeder LICENSE-APACHE LICENSE-MIT README.md \
+            | gzip -n > "dist/${stage}.tar.gz"
+          rm -rf "dist/${stage}"
+          ( cd dist && sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256" )
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-binaries:
+    name: Sign and publish binaries
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: read
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      REPOSITORY: ${{ github.repository }}
+    steps:
+      - name: Download binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 #v8.0.2
+        with:
+          path: staging
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Collect archives and generate the checksum manifest
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          mv staging/*.tar.gz staging/*.tar.gz.sha256 dist/
+          ( cd dist && sha256sum -- *.tar.gz > SHA256SUMS )
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the checksum manifest
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+
+      - name: Verify signatures
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cosign verify-blob SHA256SUMS \
+            --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity-regexp="^https://github\\.com/${REPOSITORY}/\\.github/workflows/release\\.yml@" \
+            --certificate-oidc-issuer='https://token.actions.githubusercontent.com'
+          for archive in *.tar.gz; do
+            gh attestation verify "${archive}" \
+              --repo "${REPOSITORY}" \
+              --signer-workflow "${REPOSITORY}/.github/workflows/release.yml"
+          done
+
+      - name: Upload binaries to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            dist/*.tar.gz dist/*.sha256 dist/SHA256SUMS dist/SHA256SUMS.sigstore.json \
+            --repo "${REPOSITORY}" --clobber

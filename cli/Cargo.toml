@@ -1,0 +1,15 @@
+# The `tcash` umbrella CLI and its core library (PLAN P41, docs/plans/PLAN-ONBOARDING.md).
+# Its own workspace and Cargo.lock: it talks JSON-RPC to zebrad and tcash-wallet and links no
+# Zebra or librustzcash crate.
+[workspace]
+resolver = "2"
+members = ["tcash-core", "tcash"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.release]
+codegen-units = 4

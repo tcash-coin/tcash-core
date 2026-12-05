@@ -1,0 +1,243 @@
+//! Tests for the TCASH receiver restriction in address generation ([`super::chain_address_request`]).
+//!
+//! TCASH has no Sapling pool, so a TCASH wallet must never create, store or show an address with
+//! a Sapling receiver. Zcash wallets keep upstream behaviour.
+
+use rusqlite::Connection;
+use secrecy::SecretVec;
+use tempfile::NamedTempFile;
+use zcash_client_backend::data_api::{AccountBirthday, WalletRead, WalletWrite, chain::ChainState};
+use zcash_keys::{
+    address::Address,
+    keys::{
+        AddressGenerationError, ReceiverRequirement::*, UnifiedAddressRequest, UnifiedSpendingKey,
+    },
+};
+use zcash_primitives::block::BlockHash;
+use zcash_protocol::consensus::{
+    self, BlockHeight, MAIN_NETWORK, NetworkUpgrade, Parameters, TEST_NETWORK, TcashNetwork,
+};
+use zip32::{AccountId, DiversifierIndex};
+
+use super::chain_address_request;
+use crate::{
+    WalletDb,
+    error::SqliteClientError,
+    testing::db::{test_clock, test_rng},
+    util::testing::FixedClock,
+    wallet::init::WalletMigrator,
+};
+
+/// The seed of every test account.
+const SEED: [u8; 32] = [7; 32];
+
+type TestDb<P> = WalletDb<Connection, P, FixedClock, rand_chacha::ChaChaRng>;
+
+/// A fresh, migrated wallet database for `params`.
+fn wallet<P: Parameters + Clone + 'static>(params: P) -> (NamedTempFile, TestDb<P>) {
+    let file = NamedTempFile::new().unwrap();
+    let mut db = WalletDb::for_path(file.path(), params, test_clock(), test_rng()).unwrap();
+    WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+    (file, db)
+}
+
+/// Creates the account of [`SEED`], born just before Sapling activation, and sets the chain tip
+/// to its birthday so that addresses can be exposed.
+fn create_account<P: Parameters + Clone + 'static>(
+    db: &mut TestDb<P>,
+    params: &P,
+) -> crate::AccountUuid {
+    let birthday_height = params
+        .activation_height(NetworkUpgrade::Sapling)
+        .map_or(BlockHeight::from_u32(0), |h| h - 1);
+    let birthday =
+        AccountBirthday::from_parts(ChainState::empty(birthday_height, BlockHash([0; 32])), None);
+    let (account, _) = db
+        .create_account("test", &SecretVec::new(SEED.to_vec()), &birthday, None)
+        .unwrap();
+    db.update_chain_tip(birthday_height + 1).unwrap();
+    account
+}
+
+/// Every address the wallet stores for `account` (including those it shows through
+/// `list_addresses`), decoded.
+fn stored_addresses<P: Parameters + Clone + 'static>(
+    db: &TestDb<P>,
+    params: &P,
+    account: crate::AccountUuid,
+) -> Vec<Address> {
+    let mut stmt = db
+        .conn
+        .prepare(
+            "SELECT addresses.address FROM addresses
+             JOIN accounts ON accounts.id = addresses.account_id
+             WHERE accounts.uuid = :uuid",
+        )
+        .unwrap();
+    let stored: Vec<Address> = stmt
+        .query_map(
+            rusqlite::named_params! {":uuid": account.expose_uuid()},
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+        .map(|s| Address::decode(params, &s.unwrap()).expect("stored addresses decode"))
+        .collect();
+    let shown = db.list_addresses(account).unwrap();
+    assert!(!shown.is_empty());
+    assert!(!stored.is_empty());
+    stored
+}
+
+fn has_sapling(address: &Address) -> bool {
+    match address {
+        Address::Sapling(_) => true,
+        Address::Unified(ua) => ua.sapling().is_some(),
+        Address::Transparent(_) | Address::Tex(_) | Address::PqTransparent { .. } => false,
+    }
+}
+
+/// The ways a wallet generates and stores addresses: account creation (the default address,
+/// from `AllAvailableKeys`, and the pre-generated transparent gap addresses),
+/// `get_next_available_address` and `get_address_for_index`.
+fn exercise_address_generation<P: Parameters + Clone + 'static>(
+    params: P,
+) -> (Vec<Address>, Result<(), SqliteClientError>) {
+    let (_file, mut db) = wallet(params.clone());
+    let account = create_account(&mut db, &params);
+    // (`AllAvailableKeys` is what account creation uses for the default address. Asked of
+    // `get_next_available_address` on Zcash it requires Sapling and transparent at once, which
+    // runs into the transparent gap limit; that is upstream behaviour and not under test here.)
+    for request in [
+        UnifiedAddressRequest::ALLOW_ALL,
+        UnifiedAddressRequest::unsafe_custom(Allow, Allow, Omit),
+    ] {
+        db.get_next_available_address(account, request)
+            .unwrap()
+            .expect("account exists");
+    }
+    for index in [1_000u32, 2_000] {
+        db.get_address_for_index(
+            account,
+            DiversifierIndex::from(index),
+            UnifiedAddressRequest::ALLOW_ALL,
+        )
+        .unwrap();
+    }
+    // A request that requires a Sapling receiver.
+    let require_sapling = db
+        .get_next_available_address(
+            account,
+            UnifiedAddressRequest::unsafe_custom(Allow, Require, Omit),
+        )
+        .map(|_| ());
+    (stored_addresses(&db, &params, account), require_sapling)
+}
+
+/// On every TCASH network, no address the wallet creates, stores or lists has a Sapling
+/// receiver, every unified address has an Orchard one, and a request requiring Sapling is
+/// refused.
+#[test]
+fn tcash_wallets_never_store_sapling_receivers() {
+    for network in [
+        TcashNetwork::Main,
+        TcashNetwork::Test,
+        TcashNetwork::Regtest,
+    ] {
+        let (addresses, require_sapling) = exercise_address_generation(network);
+        for address in &addresses {
+            assert!(!has_sapling(address), "{network:?}: {address:?}");
+            if let Address::Unified(ua) = address {
+                assert!(ua.orchard().is_some(), "{network:?}: {address:?}");
+            }
+        }
+        assert!(
+            matches!(
+                require_sapling,
+                Err(SqliteClientError::AddressGeneration(
+                    AddressGenerationError::ReceiverTypeNotSupported(_)
+                ))
+            ),
+            "{network:?}: {require_sapling:?}"
+        );
+    }
+}
+
+/// Zcash wallets keep upstream behaviour: Sapling receivers are generated and stored.
+#[test]
+fn zcash_wallets_keep_sapling_receivers() {
+    for network in [
+        consensus::Network::MainNetwork,
+        consensus::Network::TestNetwork,
+    ] {
+        let (addresses, require_sapling) = exercise_address_generation(network);
+        assert!(addresses.iter().any(has_sapling), "{network:?}");
+        require_sapling.unwrap();
+    }
+}
+
+/// [`chain_address_request`] maps requests on TCASH and passes them through on Zcash.
+#[test]
+fn chain_address_request_per_chain() {
+    let ufvk = UnifiedSpendingKey::from_seed(&TEST_NETWORK, &SEED, AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    let uivk = ufvk.to_unified_incoming_viewing_key();
+
+    let requirements = |request: UnifiedAddressRequest| match request {
+        UnifiedAddressRequest::Custom(r) => (r.orchard(), r.sapling(), r.p2pkh()),
+        UnifiedAddressRequest::AllAvailableKeys => panic!("expected a custom request"),
+    };
+
+    // Zcash: unchanged, including AllAvailableKeys.
+    assert!(matches!(
+        chain_address_request(
+            &MAIN_NETWORK,
+            &uivk,
+            UnifiedAddressRequest::AllAvailableKeys
+        ),
+        Ok(UnifiedAddressRequest::AllAvailableKeys)
+    ));
+    assert_eq!(
+        requirements(
+            chain_address_request(
+                &TEST_NETWORK,
+                &uivk,
+                UnifiedAddressRequest::unsafe_custom(Allow, Require, Omit)
+            )
+            .unwrap()
+        ),
+        (Allow, Require, Omit)
+    );
+
+    // TCASH: Sapling omitted, or refused when required.
+    let tcash = TcashNetwork::Regtest;
+    assert_eq!(
+        requirements(
+            chain_address_request(&tcash, &uivk, UnifiedAddressRequest::AllAvailableKeys).unwrap()
+        ),
+        (Require, Omit, Require)
+    );
+    assert_eq!(
+        requirements(
+            chain_address_request(&tcash, &uivk, UnifiedAddressRequest::ALLOW_ALL).unwrap()
+        ),
+        (Allow, Omit, Allow)
+    );
+    assert!(matches!(
+        chain_address_request(
+            &tcash,
+            &uivk,
+            UnifiedAddressRequest::unsafe_custom(Allow, Require, Omit)
+        ),
+        Err(AddressGenerationError::ReceiverTypeNotSupported(_))
+    ));
+    // Sapling alone cannot be the shielded receiver on TCASH.
+    assert!(matches!(
+        chain_address_request(
+            &tcash,
+            &uivk,
+            UnifiedAddressRequest::unsafe_custom(Omit, Allow, Require)
+        ),
+        Err(AddressGenerationError::NoSatisfiableReceiver)
+    ));
+}

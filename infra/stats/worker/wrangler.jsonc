@@ -1,0 +1,21 @@
+// tcash-stats Worker: https://tcash.one/api/testnet/stats.json (see ../README.md).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tcash-stats",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  // account_id comes from CLOUDFLARE_ACCOUNT_ID at deploy time (no account or zone IDs in the public repo).
+  "workers_dev": false,
+  "preview_urls": false,
+  // Apex: the collector PUTs here. www: the website (Cloudflare Pages, canonical https://www.tcash.one) reads here.
+  "routes": [
+    { "pattern": "tcash.one/api/testnet/*", "zone_name": "tcash.one" },
+    { "pattern": "www.tcash.one/api/testnet/*", "zone_name": "tcash.one" }
+  ],
+  "r2_buckets": [{ "binding": "STATS", "bucket_name": "tcash-stats" }],
+  // One global LiveStats object pushes new stats to open pages over WebSockets (src/live.js). SQLite-backed, so it
+  // runs on the Workers Free plan.
+  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LiveStats" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveStats"] }],
+  "observability": { "enabled": true }
+}

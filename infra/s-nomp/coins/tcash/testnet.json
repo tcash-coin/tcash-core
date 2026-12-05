@@ -1,0 +1,16 @@
+{
+    "name": "tcash_testnet",
+    "symbol": "TCSH",
+    "algorithm": "equihash",
+    "parameters": {"N": 200, "K": 9, "personalization": "TcashPoW"},
+    "_comment_parameters": "TCASH PoW: Equihash (200, 9) with BLAKE2b personalization TcashPoW (PLAN D3). Required: stratum-pool has no default (CHANGES TB14f).",
+    "hasGetInfo": true,
+    "_comment_hasGetInfo": "required to use Zebra RPCs",
+    "payFoundersReward": false,
+    "vFundingStreams": false,
+    "_comment_funding": "TCASH has no founders' reward and no funding streams; zebrad builds the coinbase (getblocktemplate coinbasetxn) anyway.",
+    "requireShielding": true,
+    "_comment_requireShielding": "Transparent coinbase must be shielded to Ironwood before it is spent (PLAN P6).",
+    "txfee": 0.0004,
+    "poolOptions": {"confirmations": 100}
+}

@@ -1,0 +1,111 @@
+# syntax=docker/dockerfile:1
+
+FROM stagex/pallet-rust:1.95.0@sha256:2d90b9552412ee2c4fa2a13b489c2f28c044be7fb5d6a942bfd5a480a5c288fd AS pallet-rust
+FROM stagex/user-protobuf:26.1@sha256:b399bb058216a55130d83abcba4e5271d8630fff55abbb02ed40818b0d96ced1 AS protobuf
+FROM stagex/user-abseil-cpp:20240116.2@sha256:183e8aff7b3e8b37ab8e89a20a364a21d99ce506ae624028b92d3bed747d2c06 AS abseil-cpp
+
+# --- Stage 1: Build with Rust --- (amd64)
+FROM pallet-rust AS builder
+COPY --from=protobuf . /
+COPY --from=abseil-cpp . /
+
+ENV SOURCE_DATE_EPOCH=1
+ENV TARGET_ARCH=x86_64-unknown-linux-musl
+ENV CFLAGS=-target\ x86_64-unknown-linux-musl
+ENV CXXFLAGS=-stdlib=libc++
+ENV CXXSTDLIB=c++
+ENV CARGO_HOME=/usr/local/cargo
+ENV CARGO_TARGET_DIR="/usr/src/zallet/target"
+ENV CARGO_INCREMENTAL=0
+ENV RUST_BACKTRACE=1
+ENV RUSTFLAGS="\
+-C codegen-units=1 \
+-C target-feature=+crt-static \
+-C linker=clang \
+-C link-arg=-fuse-ld=lld \
+-C link-arg=-Wl,--allow-multiple-definition \
+-C link-arg=-Wl,--whole-archive \
+-C link-arg=/usr/lib/libc++.a \
+-C link-arg=/usr/lib/libc++abi.a \
+-C link-arg=/usr/lib/libzstd.a \
+-C link-arg=/usr/lib/libz.a \
+-C link-arg=-Wl,--no-whole-archive \
+-C link-arg=-ldl \
+-C link-arg=-lm \
+-C link-arg=-Wl,--build-id=none"
+WORKDIR /usr/src/zallet
+COPY . .
+
+# Fetch dependencies for both resolution graphs (zcash/zallet#540): the root
+# workspace (launcher + zallet-core + tools) and the backend workspace, each
+# with its own lockfile.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo fetch --locked --target ${TARGET_ARCH} \
+    && cargo fetch --locked --target ${TARGET_ARCH} \
+        --manifest-path backends/zebra/Cargo.toml
+
+# Build the backend binary (from its own workspace) and the user-facing
+# `zallet` launcher, which dispatches to whichever backend binary the config's
+# `backend` key names, installed next to itself.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/usr/src/zallet/target \
+    cargo install \
+        --frozen \
+        --path backends/zebra \
+        --bin zallet-zebra \
+        --target ${TARGET_ARCH} \
+        --features rpc-cli,zcashd-import \
+    && cargo install \
+        --frozen \
+        --path zallet \
+        --bin zallet \
+        --target ${TARGET_ARCH} \
+    && OUT="/usr/src/zallet/target/${TARGET_ARCH}/release" \
+    \
+    # Copy completions and manpages out of the cache mount. They are generated
+    # by zallet-core's build script (both backend builds emit identical trees
+    # into the shared target dir; the CLI surface is the same `zallet` command).
+    && install -d /usr/local/share/zallet \
+    && cp -a "${OUT}/completions" /usr/local/share/zallet/completions \
+    && cp -a "${OUT}/manpages"  /usr/local/share/zallet/manpages \
+    \
+    # Generate the Debian copyright file across the UNION of the shipped
+    # binaries' dependency graphs (gen-copyright resolves each workspace's
+    # lockfile; the per-binary graphs differ, so no single build can see all).
+    #
+    # This stagex builder's rustc has ONLY the musl target installed (there is
+    # no separate glibc host triple), so a bare `cargo run` (no --target) still
+    # implicitly resolves to x86_64-unknown-linux-musl, but by a different
+    # cargo codepath than an explicit `--target` invocation: it fails to build
+    # `serde_derive`'s proc-macro crate-type for that target ("cannot produce
+    # proc-macro ... as the target x86_64-unknown-linux-musl does not support
+    # these crate types"), even though the `cargo install --target
+    # ${TARGET_ARCH}` calls above build serde_derive-dependent crates for the
+    # exact same target successfully. Passing --target explicitly here too
+    # (matching the pattern that already works above) avoids the bare-cargo
+    # codepath and fixes it.
+    && cargo run --release --locked -p gen-copyright --target ${TARGET_ARCH} \
+        -- --out /usr/local/share/zallet/debian-copyright
+
+# --- Stage 2: layer for local binary extraction ---
+FROM scratch AS export
+
+# Both binaries at the root: the launcher + the real backend binary.
+COPY --from=builder /usr/local/cargo/bin/zallet /zallet
+COPY --from=builder /usr/local/cargo/bin/zallet-zebra /zallet-zebra
+
+# Export the whole zallet share tree (completions, manpages, metadata, etc.)
+COPY --from=builder /usr/local/share/zallet /usr/local/share/zallet
+
+# --- Stage 3: Minimal runtime with stagex ---
+FROM scratch AS runtime
+USER 1000:1000
+# `zallet` is the launcher: it reads the config's `backend` key (default
+# `zebra-state`) and execs the matching backend binary installed next to it.
+# Consumers that want a specific backend can also run `zallet-zebra` directly.
+COPY --from=export /zallet /usr/local/bin/zallet
+COPY --from=export /zallet-zebra /usr/local/bin/zallet-zebra
+WORKDIR /var/lib/zallet
+ENTRYPOINT ["zallet"]

@@ -1,0 +1,464 @@
+        FAIL [   0.402s] (530/581) zebrad::zebrad-tests integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results
+  stdout ───
+
+    running 1 test
+    2026-12-03T19:44:18.022556Z  INFO zebrad::components::tracing::component: started tracing component filter="info" TRACING_STATIC_MAX_LEVEL=LevelFilter::INFO LOG_STATIC_MAX_LEVEL=Info
+    2026-12-03T19:44:18.022597Z  INFO zebrad::components::tracing::component: set 'tracing.progress_bar ="summary"' in zebrad.toml to activate progress bars
+    2026-12-03T19:44:18.022602Z  INFO zebrad::application: Diagnostic metadata:
+    version: 7.2.0+git.145cf34
+    Zcash network: TcashRegtest
+    running state version: 29.0.0
+    initial disk state version: creating.new.database
+    features: default,default_release_binaries,howudoin,indicatif,metrics_exporter_prometheus,metrics_util,opentelemetry,progress_bar,prometheus,release_max_level_info,sentry
+    branch: HEAD
+    git commit: 145cf34
+    commit timestamp: 2026-12-03T18:41:57.000000000Z
+    target triple: x86_64-unknown-linux-gnu
+    rust compiler: 1.100.0
+    rust release date: 2026-11-09
+    optimization level: 3
+    debug checks: true
+    2026-12-03T19:44:18.022614Z  INFO zebrad::application: Using config file at: "/tmp/zebrad_testseEpkKJ/zebrad.toml"
+    2026-12-03T19:44:18.022617Z  INFO zebrad::application: ZebradConfig { consensus: Config { checkpoint_sync: true }, metrics: Config { endpoint_addr: None }, network: Config { listen_addr: 127.0.0.1:0, external_addr: None, network: TcashRegtest, compact_block_relay: false, initial_mainnet_peers: {}, initial_testnet_peers: {}, cache_dir: CustomPath("/tmp/zebrad_testseEpkKJ"), peerset_initial_target_size: 25, crawl_new_peer_interval: 30s, max_connections_per_ip: 1 }, state: Config { cache_dir: "<user-cache>/zebra", ephemeral: true, should_backup_non_finalized_state: true, delete_old_database: true, debug_stop_at_height: None, debug_validity_check_interval: Some(300s), debug_skip_non_finalized_state_backup_task: false }, tracing: Config { inner: InnerConfig { use_color: true, force_use_color: false, filter: None, buffer_limit: 128000, endpoint_addr: None, flamegraph: None, progress_bar: None, log_file: None, log_format: Text, use_journald: false, opentelemetry_endpoint: None, opentelemetry_service_name: None, opentelemetry_sample_percent: None } }, sync: Config { download_concurrency_limit: 50, checkpoint_verify_concurrency_limit: 400, full_verify_concurrency_limit: 20, parallel_cpu_threads: 0 }, mempool: Config { tx_cost_limit: 80000000, eviction_memory_time: 30s, debug_enable_at_height: Some(0), max_datacarrier_bytes: Some(83) }, notify: Config { block_notify_command: None }, rpc: Config { listen_addr: Some(127.0.0.1:0), indexer_listen_addr: None, lightwalletd_listen_addr: None, parallel_cpu_threads: 1, debug_force_finished_sync: false, cookie_dir: "<user-cache>/zebra", enable_cookie_auth: false, rpc_user: None, rpc_password: None, rpc_password_file: None, max_response_body_size: 52428800 }, mining: Config { miner_address: None, extra_coinbase_data: None, miner_memo: None, internal_miner: false }, health: Config { listen_addr: None, min_connected_peers: 1, ready_max_blocks_behind: 2, enforce_on_test_networks: false, ready_max_tip_age: 300s }, zcashd_compat: Config { enabled: false, manage_zcashd: false, zcashd_source: Path, zcashd_path: None, zcashd_datadir: None, zcashd_extra_args: [], p2p_connect_addr: None, block_gossip_peer_ips: [], startup_delay: 1s, restart_backoff: 2s, restart_backoff_max: 300s, restart_reset_after: 3600s, shutdown_grace_period: 300s } }
+    2026-12-03T19:44:18.022687Z  INFO {zebrad="145cf34" net="TcashRegtest"}: zebrad::application: initialized rayon thread pool for CPU-bound tasks num_threads=16
+    2026-12-03T19:44:18.024492Z  INFO zebrad::commands::start: Starting zebrad
+    2026-12-03T19:44:18.024654Z  WARN zebrad::commands::start: TCP slow-start-after-idle is enabled, which resets TCP's congestion window between block requests and significantly reduces single-peer throughput for block propagation. Hint: set `net.ipv4.tcp_slow_start_after_idle=0` via sysctl. See https://zebra.zfnd.org/user/troubleshooting.html#linux-tcp-tuning-for-block-propagation setting="net.ipv4.tcp_slow_start_after_idle"
+    2026-12-03T19:44:18.024725Z  INFO zebrad::commands::start: initializing node state
+    2026-12-03T19:44:18.024736Z  INFO zebrad::commands::start: opening database, this may take a few minutes
+    2026-12-03T19:44:18.024860Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: creating new database with the current format running_version=29.0.0
+    2026-12-03T19:44:18.054248Z  INFO zebra_state::service::finalized_state::disk_db: Opened Zebra state cache at /tmp/.tmpEMBrZ8/zebra-state-v29-tcashregtest-ukpVla
+    2026-12-03T19:44:18.056107Z  INFO zebra_state::service: loaded Zebra state cache chain_tip=None
+    2026-12-03T19:44:18.056300Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: marked database format as newly created running_version=29.0.0 disk_version=29.0.0
+    2026-12-03T19:44:18.056325Z  INFO zebra_state::service: starting legacy chain check
+    2026-12-03T19:44:18.056353Z  INFO zebra_state::service: cached state consensus branch is valid: no legacy chain found
+    2026-12-03T19:44:18.056413Z  INFO zebrad::commands::start: logging database metrics on startup
+    2026-12-03T19:44:18.056440Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: database format is valid running_version=29.0.0 initial_disk_version=None
+    2026-12-03T19:44:18.056896Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Disk Size: 0 B
+    2026-12-03T19:44:18.056900Z  INFO zebra_state::service::finalized_state::disk_db: Total Live Data Disk Size: 0 B
+    2026-12-03T19:44:18.056904Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Memory Size: 61.4 KB
+    2026-12-03T19:44:18.056976Z  INFO zebrad::commands::start: initializing network
+    2026-12-03T19:44:18.057039Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Trying to open Zcash protocol endpoint at 127.0.0.1:0...
+    2026-12-03T19:44:18.057099Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Opened Zcash protocol endpoint at 127.0.0.1:37975
+    2026-12-03T19:44:18.057201Z  INFO zebra_network::address_book_updater: starting the address book updater
+    2026-12-03T19:44:18.060140Z  WARN add_initial_peers: zebra_network::config: no initial peers in the network config. Hint: you must configure at least one peer IP or DNS seeder to run Zebra, give it some previously cached peer IP addresses on disk, or make sure Zebra's listener port gets inbound connections.
+    2026-12-03T19:44:18.060247Z  INFO add_initial_peers: zebra_network::peer_set::initialize: connecting to initial peer set ipv4_peer_count=0 ipv6_peer_count=0
+    2026-12-03T19:44:18.060268Z  INFO add_initial_peers: zebra_network::peer_set::initialize: finished connecting to initial seed and disk cache peers handshake_success_total=0 handshake_error_total=0 outbound_connections=0
+    2026-12-03T19:44:18.060307Z  INFO zebra_network::peer_set::initialize: sending initial request for peers active_initial_peer_count=0
+    2026-12-03T19:44:18.060358Z  INFO zebrad::commands::start: initializing verifiers
+    2026-12-03T19:44:18.060429Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: starting state checkpoint validation
+    2026-12-03T19:44:18.060794Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: state is not fully synced yet, remaining checkpoints will be verified during syncing
+    2026-12-03T19:44:18.060804Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: finished state checkpoint validation
+    2026-12-03T19:44:18.060803Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: initializing block verifier router tip=None max_checkpoint_height=Height(0)
+    2026-12-03T19:44:18.060844Z  INFO zebrad::commands::start: initializing syncer
+    2026-12-03T19:44:18.060902Z  INFO zebrad::commands::start: initializing mempool
+    2026-12-03T19:44:18.060954Z  INFO zebrad::commands::start: fully initializing inbound peer request handler
+    2026-12-03T19:44:18.061103Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:34725
+    test child was already taken
+    ignoring kill because ignore_exited is true
+    test integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results ... FAILED
+
+    failures:
+
+    failures:
+        integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.37s
+
+  stderr ───
+    Error: 
+       0: stdout of command did not log any matches for the given regex,
+          within the unlimited command timeout
+
+    Match Regex:
+       [
+           "Opened RPC endpoint at ",
+       ]
+
+    Command:
+       cd "/tmp/zebrad_testsx3ZEsL" && TEMP="/tmp/.tmpr1heEN" TMP="/tmp/.tmpr1heEN" TMPDIR="/tmp/.tmpr1heEN" "<repo>/zebra/target/release/zebrad" "-c" "/tmp/zebrad_testsx3ZEsL/zebrad.toml" "start"
+
+    Exit Status:
+       command exited unsuccessfully with status code 1
+
+    <repo>/zebra/target/release/zebrad Unread Stderr:
+       error: zebrad fatal error: I/O operation failed: Regtest is a Zcash network, and this zebrad was built without the `zcash-networks` feature, so it only runs TCASH networks. Hint: set `network.network` to TcashMainnet, TcashTestnet or TcashRegtest. Zcash networks are for testing only: build zebrad with `--features zcash-networks` to use them
+
+
+      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ BACKTRACE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+       1: <color_eyre[38d1641e8d000f31]::config::EyreHook>::into_eyre_hook::{closure#0}<unknown>
+          at <unknown source file>:<unknown line>
+                                     ⋮ 1 frame hidden ⋮                               
+       3: expect_line_matching_regexes<tempfile::dir::TempDir, zebra_test::command::ChildOutput><unknown>
+          at <repo>/zebra/zebra-test/src/command.rs:1584
+       4: expect_line_matching_regex_set<tempfile::dir::TempDir, zebra_test::command::ChildOutput, &str><unknown>
+          at <repo>/zebra/zebra-test/src/command.rs:1505
+       5: expect_stdout_line_matches<tempfile::dir::TempDir, &str><unknown>
+          at <repo>/zebra/zebra-test/src/command.rs:1285
+       6: read_listen_addr_from_logs<unknown>
+          at <repo>/zebra/zebrad/tests/common/config.rs:175
+       7: {async_fn#0}<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:98
+       8: {async_block#0}<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1577
+       9: poll<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/future/future.rs:133
+      10: {closure#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/park.rs:376
+      11: with_budget<core::task::poll::Poll<core::result::Result<(), eyre::Report>>, tokio::runtime::park::{impl#4}::block_on::{closure_env#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/task/coop/mod.rs:167
+      12: budget<core::task::poll::Poll<core::result::Result<(), eyre::Report>>, tokio::runtime::park::{impl#4}::block_on::{closure_env#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/task/coop/mod.rs:133
+                                     ⋮ 1 frame hidden ⋮                               
+      14: block_on<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/context/blocking.rs:66
+      15: {closure#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/scheduler/multi_thread/mod.rs:90
+      16: enter_runtime<tokio::runtime::scheduler::multi_thread::{impl#0}::block_on::{closure_env#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>>, core::result::Result<(), eyre::Report>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/context/runtime.rs:65
+      17: block_on<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/scheduler/multi_thread/mod.rs:89
+      18: block_on_inner<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/runtime.rs:381
+      19: block_on<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/runtime.rs:348
+      20: address_index_rpcs_answer_other_chain_addresses_with_empty_results<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1608
+      21: {closure#0}<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1555
+      22: call_once<zebrad_tests::integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results::{closure_env#0}, ()><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+                                     ⋮ 1 frame hidden ⋮                               
+      24: test[a219e1e8d32224be]::__rust_begin_short_backtrace::<core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>, fn() -> core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:701
+      25: <test[a219e1e8d32224be]::types::RunnableTest>::run<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/types.rs:147
+      26: test[a219e1e8d32224be]::run_test_in_process::{closure#0}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:724
+      27: <core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}> as core[62e902411887be45]::ops::function::FnOnce<()>>::call_once<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panic/unwind_safe.rs:275
+      28: std[c60ef17cbf7de79f]::panicking::catch_unwind::do_call::<core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}>, core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:573
+      29: std[c60ef17cbf7de79f]::panicking::catch_unwind::<core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>, core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:541
+      30: std[c60ef17cbf7de79f]::panic::catch_unwind::<core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}>, core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panic.rs:359
+                                     ⋮ 1 frame hidden ⋮                               
+      32: test[a219e1e8d32224be]::run_test::{closure#0}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:645
+      33: test[a219e1e8d32224be]::run_test::{closure#1}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:675
+      34: std[c60ef17cbf7de79f]::sys::backtrace::__rust_begin_short_backtrace::<test[a219e1e8d32224be]::run_test::{closure#1}, ()><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/backtrace.rs:166
+      35: std[c60ef17cbf7de79f]::thread::lifecycle::spawn_unchecked::<test[a219e1e8d32224be]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/thread/lifecycle.rs:70
+                                    ⋮ 4 frames hidden ⋮                               
+      40: std[c60ef17cbf7de79f]::thread::lifecycle::spawn_unchecked::<test[a219e1e8d32224be]::run_test::{closure#1}, ()>::{closure#1}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/thread/lifecycle.rs:68
+                                     ⋮ 1 frame hidden ⋮                               
+      42: <alloc[2a0ada2ddd1fabff]::boxed::Box<dyn core[62e902411887be45]::ops::function::FnOnce<(), Output = ()> + core[62e902411887be45]::marker::Send> as core[62e902411887be45]::ops::function::FnOnce<()>>::call_once<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/boxed.rs:2395
+      43: <std[c60ef17cbf7de79f]::sys::thread::unix::Thread>::new::thread_start<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/thread/unix.rs:127
+
+    Run with COLORBT_SHOW_HIDDEN=1 environment variable to disable frame filtering.
+    Run with RUST_BACKTRACE=full to include source snippets.
+
+        FAIL [   0.788s] (547/581) zebrad::zebrad-tests integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated
+  stdout ───
+
+    running 1 test
+    2026-12-03T19:44:18.055871Z  INFO zebrad::components::tracing::component: started tracing component filter="info" TRACING_STATIC_MAX_LEVEL=LevelFilter::INFO LOG_STATIC_MAX_LEVEL=Info
+    2026-12-03T19:44:18.055922Z  INFO zebrad::components::tracing::component: set 'tracing.progress_bar ="summary"' in zebrad.toml to activate progress bars
+    2026-12-03T19:44:18.055928Z  INFO zebrad::application: Diagnostic metadata:
+    version: 7.2.0+git.145cf34
+    Zcash network: TcashRegtest
+    running state version: 29.0.0
+    initial disk state version: creating.new.database
+    features: default,default_release_binaries,howudoin,indicatif,metrics_exporter_prometheus,metrics_util,opentelemetry,progress_bar,prometheus,release_max_level_info,sentry
+    branch: HEAD
+    git commit: 145cf34
+    commit timestamp: 2026-12-03T18:41:57.000000000Z
+    target triple: x86_64-unknown-linux-gnu
+    rust compiler: 1.100.0
+    rust release date: 2026-11-09
+    optimization level: 3
+    debug checks: true
+    2026-12-03T19:44:18.055938Z  INFO zebrad::application: Using config file at: "/tmp/zebrad_testsRibCdl/zebrad.toml"
+    2026-12-03T19:44:18.055941Z  INFO zebrad::application: ZebradConfig { consensus: Config { checkpoint_sync: true }, metrics: Config { endpoint_addr: None }, network: Config { listen_addr: 127.0.0.1:0, external_addr: None, network: TcashRegtest, compact_block_relay: false, initial_mainnet_peers: {}, initial_testnet_peers: {}, cache_dir: CustomPath("/tmp/zebrad_testsRibCdl"), peerset_initial_target_size: 1, crawl_new_peer_interval: 30s, max_connections_per_ip: 1 }, state: Config { cache_dir: "<user-cache>/zebra", ephemeral: true, should_backup_non_finalized_state: true, delete_old_database: true, debug_stop_at_height: None, debug_validity_check_interval: Some(300s), debug_skip_non_finalized_state_backup_task: false }, tracing: Config { inner: InnerConfig { use_color: true, force_use_color: false, filter: None, buffer_limit: 128000, endpoint_addr: None, flamegraph: None, progress_bar: None, log_file: None, log_format: Text, use_journald: false, opentelemetry_endpoint: None, opentelemetry_service_name: None, opentelemetry_sample_percent: None } }, sync: Config { download_concurrency_limit: 50, checkpoint_verify_concurrency_limit: 400, full_verify_concurrency_limit: 20, parallel_cpu_threads: 0 }, mempool: Config { tx_cost_limit: 80000000, eviction_memory_time: 30s, debug_enable_at_height: Some(0), max_datacarrier_bytes: Some(83) }, notify: Config { block_notify_command: None }, rpc: Config { listen_addr: Some(127.0.0.1:0), indexer_listen_addr: None, lightwalletd_listen_addr: None, parallel_cpu_threads: 1, debug_force_finished_sync: false, cookie_dir: "<user-cache>/zebra", enable_cookie_auth: false, rpc_user: None, rpc_password: None, rpc_password_file: None, max_response_body_size: 52428800 }, mining: Config { miner_address: None, extra_coinbase_data: None, miner_memo: None, internal_miner: false }, health: Config { listen_addr: None, min_connected_peers: 1, ready_max_blocks_behind: 2, enforce_on_test_networks: false, ready_max_tip_age: 300s }, zcashd_compat: Config { enabled: false, manage_zcashd: false, zcashd_source: Path, zcashd_path: None, zcashd_datadir: None, zcashd_extra_args: [], p2p_connect_addr: None, block_gossip_peer_ips: [], startup_delay: 1s, restart_backoff: 2s, restart_backoff_max: 300s, restart_reset_after: 3600s, shutdown_grace_period: 300s } }
+    2026-12-03T19:44:18.056029Z  INFO {zebrad="145cf34" net="TcashRegtest"}: zebrad::application: initialized rayon thread pool for CPU-bound tasks num_threads=16
+    2026-12-03T19:44:18.057531Z  INFO zebrad::commands::start: Starting zebrad
+    2026-12-03T19:44:18.057668Z  WARN zebrad::commands::start: TCP slow-start-after-idle is enabled, which resets TCP's congestion window between block requests and significantly reduces single-peer throughput for block propagation. Hint: set `net.ipv4.tcp_slow_start_after_idle=0` via sysctl. See https://zebra.zfnd.org/user/troubleshooting.html#linux-tcp-tuning-for-block-propagation setting="net.ipv4.tcp_slow_start_after_idle"
+    2026-12-03T19:44:18.057728Z  INFO zebrad::commands::start: initializing node state
+    2026-12-03T19:44:18.057739Z  INFO zebrad::commands::start: opening database, this may take a few minutes
+    2026-12-03T19:44:18.057840Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: creating new database with the current format running_version=29.0.0
+    2026-12-03T19:44:18.085236Z  INFO zebra_state::service::finalized_state::disk_db: Opened Zebra state cache at /tmp/.tmpWoY5WD/zebra-state-v29-tcashregtest-zgsoxs
+    2026-12-03T19:44:18.085491Z  INFO zebra_state::service: loaded Zebra state cache chain_tip=None
+    2026-12-03T19:44:18.085644Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: marked database format as newly created running_version=29.0.0 disk_version=29.0.0
+    2026-12-03T19:44:18.085707Z  INFO zebra_state::service: starting legacy chain check
+    2026-12-03T19:44:18.085733Z  INFO zebra_state::service: cached state consensus branch is valid: no legacy chain found
+    2026-12-03T19:44:18.085776Z  INFO zebrad::commands::start: logging database metrics on startup
+    2026-12-03T19:44:18.087078Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: database format is valid running_version=29.0.0 initial_disk_version=None
+    2026-12-03T19:44:18.087159Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Disk Size: 0 B
+    2026-12-03T19:44:18.087176Z  INFO zebra_state::service::finalized_state::disk_db: Total Live Data Disk Size: 0 B
+    2026-12-03T19:44:18.087180Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Memory Size: 61.4 KB
+    2026-12-03T19:44:18.087224Z  INFO zebrad::commands::start: initializing network
+    2026-12-03T19:44:18.087268Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Trying to open Zcash protocol endpoint at 127.0.0.1:0...
+    2026-12-03T19:44:18.087339Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Opened Zcash protocol endpoint at 127.0.0.1:35559
+    2026-12-03T19:44:18.087606Z  INFO zebra_network::address_book_updater: starting the address book updater
+    2026-12-03T19:44:18.089889Z  WARN add_initial_peers: zebra_network::config: no initial peers in the network config. Hint: you must configure at least one peer IP or DNS seeder to run Zebra, give it some previously cached peer IP addresses on disk, or make sure Zebra's listener port gets inbound connections.
+    2026-12-03T19:44:18.089915Z  INFO add_initial_peers: zebra_network::peer_set::initialize: connecting to initial peer set ipv4_peer_count=0 ipv6_peer_count=0
+    2026-12-03T19:44:18.089921Z  INFO add_initial_peers: zebra_network::peer_set::initialize: finished connecting to initial seed and disk cache peers handshake_success_total=0 handshake_error_total=0 outbound_connections=0
+    2026-12-03T19:44:18.089952Z  INFO zebra_network::peer_set::initialize: sending initial request for peers active_initial_peer_count=0
+    2026-12-03T19:44:18.089985Z  INFO zebrad::commands::start: initializing verifiers
+    2026-12-03T19:44:18.090005Z  INFO crawl_and_dial{new_peer_interval=30s}: zebra_network::peer_set::initialize: starting the peer address crawler crawl_new_peer_interval=30s outbound_connections=0
+    2026-12-03T19:44:18.090304Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: starting state checkpoint validation
+    2026-12-03T19:44:18.090683Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: initializing block verifier router tip=None max_checkpoint_height=Height(0)
+    2026-12-03T19:44:18.092742Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: state is not fully synced yet, remaining checkpoints will be verified during syncing
+    2026-12-03T19:44:18.092756Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: finished state checkpoint validation
+    2026-12-03T19:44:18.092775Z  INFO zebrad::commands::start: initializing syncer
+    2026-12-03T19:44:18.092826Z  INFO zebrad::commands::start: initializing mempool
+    2026-12-03T19:44:18.092874Z  INFO zebrad::commands::start: fully initializing inbound peer request handler
+    2026-12-03T19:44:18.093048Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:44631
+    2026-12-03T19:44:18.233788Z  INFO zebrad::components::tracing::component: started tracing component filter="info" TRACING_STATIC_MAX_LEVEL=LevelFilter::INFO LOG_STATIC_MAX_LEVEL=Info
+    2026-12-03T19:44:18.233854Z  INFO zebrad::components::tracing::component: set 'tracing.progress_bar ="summary"' in zebrad.toml to activate progress bars
+    2026-12-03T19:44:18.233874Z  INFO zebrad::application: Diagnostic metadata:
+    version: 7.2.0+git.145cf34
+    Zcash network: TcashRegtest
+    running state version: 29.0.0
+    initial disk state version: creating.new.database
+    features: default,default_release_binaries,howudoin,indicatif,metrics_exporter_prometheus,metrics_util,opentelemetry,progress_bar,prometheus,release_max_level_info,sentry
+    branch: HEAD
+    git commit: 145cf34
+    commit timestamp: 2026-12-03T18:41:57.000000000Z
+    target triple: x86_64-unknown-linux-gnu
+    rust compiler: 1.100.0
+    rust release date: 2026-11-09
+    optimization level: 3
+    debug checks: true
+    2026-12-03T19:44:18.233884Z  INFO zebrad::application: Using config file at: "/tmp/zebrad_testsqrkn59/zebrad.toml"
+    2026-12-03T19:44:18.233889Z  INFO zebrad::application: ZebradConfig { consensus: Config { checkpoint_sync: true }, metrics: Config { endpoint_addr: None }, network: Config { listen_addr: 127.0.0.1:0, external_addr: None, network: TcashRegtest, compact_block_relay: false, initial_mainnet_peers: {}, initial_testnet_peers: {"127.0.0.1:35559"}, cache_dir: CustomPath("/tmp/zebrad_testsqrkn59"), peerset_initial_target_size: 1, crawl_new_peer_interval: 30s, max_connections_per_ip: 1 }, state: Config { cache_dir: "<user-cache>/zebra", ephemeral: true, should_backup_non_finalized_state: true, delete_old_database: true, debug_stop_at_height: None, debug_validity_check_interval: Some(300s), debug_skip_non_finalized_state_backup_task: false }, tracing: Config { inner: InnerConfig { use_color: true, force_use_color: false, filter: None, buffer_limit: 128000, endpoint_addr: None, flamegraph: None, progress_bar: None, log_file: None, log_format: Text, use_journald: false, opentelemetry_endpoint: None, opentelemetry_service_name: None, opentelemetry_sample_percent: None } }, sync: Config { download_concurrency_limit: 50, checkpoint_verify_concurrency_limit: 400, full_verify_concurrency_limit: 20, parallel_cpu_threads: 0 }, mempool: Config { tx_cost_limit: 80000000, eviction_memory_time: 30s, debug_enable_at_height: Some(0), max_datacarrier_bytes: Some(83) }, notify: Config { block_notify_command: None }, rpc: Config { listen_addr: Some(127.0.0.1:0), indexer_listen_addr: None, lightwalletd_listen_addr: None, parallel_cpu_threads: 1, debug_force_finished_sync: false, cookie_dir: "<user-cache>/zebra", enable_cookie_auth: false, rpc_user: None, rpc_password: None, rpc_password_file: None, max_response_body_size: 52428800 }, mining: Config { miner_address: None, extra_coinbase_data: None, miner_memo: None, internal_miner: false }, health: Config { listen_addr: None, min_connected_peers: 1, ready_max_blocks_behind: 2, enforce_on_test_networks: false, ready_max_tip_age: 300s }, zcashd_compat: Config { enabled: false, manage_zcashd: false, zcashd_source: Path, zcashd_path: None, zcashd_datadir: None, zcashd_extra_args: [], p2p_connect_addr: None, block_gossip_peer_ips: [], startup_delay: 1s, restart_backoff: 2s, restart_backoff_max: 300s, restart_reset_after: 3600s, shutdown_grace_period: 300s } }
+    2026-12-03T19:44:18.233993Z  INFO {zebrad="145cf34" net="TcashRegtest"}: zebrad::application: initialized rayon thread pool for CPU-bound tasks num_threads=16
+    2026-12-03T19:44:18.235555Z  INFO zebrad::commands::start: Starting zebrad
+    2026-12-03T19:44:18.235697Z  WARN zebrad::commands::start: TCP slow-start-after-idle is enabled, which resets TCP's congestion window between block requests and significantly reduces single-peer throughput for block propagation. Hint: set `net.ipv4.tcp_slow_start_after_idle=0` via sysctl. See https://zebra.zfnd.org/user/troubleshooting.html#linux-tcp-tuning-for-block-propagation setting="net.ipv4.tcp_slow_start_after_idle"
+    2026-12-03T19:44:18.235763Z  INFO zebrad::commands::start: initializing node state
+    2026-12-03T19:44:18.235773Z  INFO zebrad::commands::start: opening database, this may take a few minutes
+    2026-12-03T19:44:18.235887Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: creating new database with the current format running_version=29.0.0
+    2026-12-03T19:44:18.258796Z  INFO zebra_state::service::finalized_state::disk_db: Opened Zebra state cache at /tmp/.tmpmKVPfh/zebra-state-v29-tcashregtest-eJPR9D
+    2026-12-03T19:44:18.259069Z  INFO zebra_state::service: loaded Zebra state cache chain_tip=None
+    2026-12-03T19:44:18.259198Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: marked database format as newly created running_version=29.0.0 disk_version=29.0.0
+    2026-12-03T19:44:18.259234Z  INFO zebra_state::service: starting legacy chain check
+    2026-12-03T19:44:18.259288Z  INFO zebra_state::service: cached state consensus branch is valid: no legacy chain found
+    2026-12-03T19:44:18.259315Z  INFO zebrad::commands::start: logging database metrics on startup
+    2026-12-03T19:44:18.260143Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: database format is valid running_version=29.0.0 initial_disk_version=None
+    2026-12-03T19:44:18.260235Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Disk Size: 0 B
+    2026-12-03T19:44:18.260249Z  INFO zebra_state::service::finalized_state::disk_db: Total Live Data Disk Size: 0 B
+    2026-12-03T19:44:18.260289Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Memory Size: 61.4 KB
+    2026-12-03T19:44:18.260305Z  INFO zebrad::commands::start: initializing network
+    2026-12-03T19:44:18.260359Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Trying to open Zcash protocol endpoint at 127.0.0.1:0...
+    2026-12-03T19:44:18.260419Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Opened Zcash protocol endpoint at 127.0.0.1:37967
+    2026-12-03T19:44:18.261770Z  INFO zebra_network::address_book_updater: starting the address book updater
+    2026-12-03T19:44:18.263104Z  INFO add_initial_peers: zebra_network::config: resolved seed peer IP addresses seed="127.0.0.1:35559" remote_ip_count=1
+    2026-12-03T19:44:18.263231Z  INFO add_initial_peers: zebra_network::peer_set::initialize: connecting to initial peer set ipv4_peer_count=1 ipv6_peer_count=0
+    2026-12-03T19:44:18.265333Z  INFO add_initial_peers: zebra_network::peer_set::initialize: finished connecting to initial seed and disk cache peers handshake_success_total=1 handshake_error_total=0 outbound_connections=1
+    2026-12-03T19:44:18.266003Z  INFO zebra_network::peer_set::initialize: sending initial request for peers active_initial_peer_count=1
+    2026-12-03T19:44:18.266639Z  INFO zebrad::commands::start: initializing verifiers
+    2026-12-03T19:44:18.266669Z  INFO crawl_and_dial{new_peer_interval=30s}: zebra_network::peer_set::initialize: starting the peer address crawler crawl_new_peer_interval=30s outbound_connections=1
+    2026-12-03T19:44:18.267496Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: starting state checkpoint validation
+    2026-12-03T19:44:18.267754Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: state is not fully synced yet, remaining checkpoints will be verified during syncing
+    2026-12-03T19:44:18.267761Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: initializing block verifier router tip=None max_checkpoint_height=Height(0)
+    2026-12-03T19:44:18.267780Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: finished state checkpoint validation
+    2026-12-03T19:44:18.267824Z  INFO zebrad::commands::start: initializing syncer
+    2026-12-03T19:44:18.267883Z  INFO zebrad::commands::start: initializing mempool
+    2026-12-03T19:44:18.267902Z  INFO zebrad::commands::start: fully initializing inbound peer request handler
+    2026-12-03T19:44:18.268075Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:37831
+    test child was already taken
+    ignoring kill because ignore_exited is true
+    test child was already taken
+    ignoring kill because ignore_exited is true
+    2026-12-03T19:44:18.428851Z  INFO zebrad::components::tracing::component: started tracing component filter="info" TRACING_STATIC_MAX_LEVEL=LevelFilter::INFO LOG_STATIC_MAX_LEVEL=Info
+    2026-12-03T19:44:18.428936Z  INFO zebrad::components::tracing::component: set 'tracing.progress_bar ="summary"' in zebrad.toml to activate progress bars
+    2026-12-03T19:44:18.428943Z  INFO zebrad::application: Diagnostic metadata:
+    version: 7.2.0+git.145cf34
+    Zcash network: TcashRegtest
+    running state version: 29.0.0
+    initial disk state version: creating.new.database
+    features: default,default_release_binaries,howudoin,indicatif,metrics_exporter_prometheus,metrics_util,opentelemetry,progress_bar,prometheus,release_max_level_info,sentry
+    branch: HEAD
+    git commit: 145cf34
+    commit timestamp: 2026-12-03T18:41:57.000000000Z
+    target triple: x86_64-unknown-linux-gnu
+    rust compiler: 1.100.0
+    rust release date: 2026-11-09
+    optimization level: 3
+    debug checks: true
+    2026-12-03T19:44:18.428952Z  INFO zebrad::application: Using config file at: "/tmp/zebrad_testsZdg6fF/zebrad.toml"
+    2026-12-03T19:44:18.428957Z  INFO zebrad::application: ZebradConfig { consensus: Config { checkpoint_sync: true }, metrics: Config { endpoint_addr: None }, network: Config { listen_addr: 127.0.0.1:0, external_addr: None, network: TcashRegtest, compact_block_relay: false, initial_mainnet_peers: {}, initial_testnet_peers: {}, cache_dir: CustomPath("/tmp/zebrad_testsZdg6fF"), peerset_initial_target_size: 1, crawl_new_peer_interval: 30s, max_connections_per_ip: 1 }, state: Config { cache_dir: "<user-cache>/zebra", ephemeral: true, should_backup_non_finalized_state: true, delete_old_database: true, debug_stop_at_height: None, debug_validity_check_interval: Some(300s), debug_skip_non_finalized_state_backup_task: false }, tracing: Config { inner: InnerConfig { use_color: true, force_use_color: false, filter: None, buffer_limit: 128000, endpoint_addr: None, flamegraph: None, progress_bar: None, log_file: None, log_format: Text, use_journald: false, opentelemetry_endpoint: None, opentelemetry_service_name: None, opentelemetry_sample_percent: None } }, sync: Config { download_concurrency_limit: 50, checkpoint_verify_concurrency_limit: 400, full_verify_concurrency_limit: 20, parallel_cpu_threads: 0 }, mempool: Config { tx_cost_limit: 80000000, eviction_memory_time: 30s, debug_enable_at_height: Some(0), max_datacarrier_bytes: Some(83) }, notify: Config { block_notify_command: None }, rpc: Config { listen_addr: Some(127.0.0.1:0), indexer_listen_addr: None, lightwalletd_listen_addr: None, parallel_cpu_threads: 1, debug_force_finished_sync: false, cookie_dir: "<user-cache>/zebra", enable_cookie_auth: false, rpc_user: None, rpc_password: None, rpc_password_file: None, max_response_body_size: 52428800 }, mining: Config { miner_address: None, extra_coinbase_data: None, miner_memo: None, internal_miner: false }, health: Config { listen_addr: None, min_connected_peers: 1, ready_max_blocks_behind: 2, enforce_on_test_networks: false, ready_max_tip_age: 300s }, zcashd_compat: Config { enabled: false, manage_zcashd: false, zcashd_source: Path, zcashd_path: None, zcashd_datadir: None, zcashd_extra_args: [], p2p_connect_addr: None, block_gossip_peer_ips: [], startup_delay: 1s, restart_backoff: 2s, restart_backoff_max: 300s, restart_reset_after: 3600s, shutdown_grace_period: 300s } }
+    2026-12-03T19:44:18.429063Z  INFO {zebrad="145cf34" net="TcashRegtest"}: zebrad::application: initialized rayon thread pool for CPU-bound tasks num_threads=16
+    2026-12-03T19:44:18.431344Z  INFO zebrad::commands::start: Starting zebrad
+    2026-12-03T19:44:18.431544Z  WARN zebrad::commands::start: TCP slow-start-after-idle is enabled, which resets TCP's congestion window between block requests and significantly reduces single-peer throughput for block propagation. Hint: set `net.ipv4.tcp_slow_start_after_idle=0` via sysctl. See https://zebra.zfnd.org/user/troubleshooting.html#linux-tcp-tuning-for-block-propagation setting="net.ipv4.tcp_slow_start_after_idle"
+    2026-12-03T19:44:18.431648Z  INFO zebrad::commands::start: initializing node state
+    2026-12-03T19:44:18.431661Z  INFO zebrad::commands::start: opening database, this may take a few minutes
+    2026-12-03T19:44:18.431823Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: creating new database with the current format running_version=29.0.0
+    2026-12-03T19:44:18.458041Z  INFO zebra_state::service::finalized_state::disk_db: Opened Zebra state cache at /tmp/.tmpdHLBth/zebra-state-v29-tcashregtest-nLVSOb
+    2026-12-03T19:44:18.459667Z  INFO zebra_state::service: loaded Zebra state cache chain_tip=None
+    2026-12-03T19:44:18.459833Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: marked database format as newly created running_version=29.0.0 disk_version=29.0.0
+    2026-12-03T19:44:18.459911Z  INFO zebra_state::service: starting legacy chain check
+    2026-12-03T19:44:18.460001Z  INFO zebra_state::service::finalized_state::disk_format::upgrade: database format is valid running_version=29.0.0 initial_disk_version=None
+    2026-12-03T19:44:18.460053Z  INFO zebra_state::service: cached state consensus branch is valid: no legacy chain found
+    2026-12-03T19:44:18.460135Z  INFO zebrad::commands::start: logging database metrics on startup
+    2026-12-03T19:44:18.460599Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Disk Size: 0 B
+    2026-12-03T19:44:18.460605Z  INFO zebra_state::service::finalized_state::disk_db: Total Live Data Disk Size: 0 B
+    2026-12-03T19:44:18.460607Z  INFO zebra_state::service::finalized_state::disk_db: Total Database Memory Size: 61.4 KB
+    2026-12-03T19:44:18.460619Z  INFO zebrad::commands::start: initializing network
+    2026-12-03T19:44:18.460655Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Trying to open Zcash protocol endpoint at 127.0.0.1:0...
+    2026-12-03T19:44:18.460745Z  INFO open_listener{addr=127.0.0.1:0}: zebra_network::peer_set::initialize: Opened Zcash protocol endpoint at 127.0.0.1:39625
+    2026-12-03T19:44:18.460856Z  INFO zebra_network::address_book_updater: starting the address book updater
+    2026-12-03T19:44:18.462614Z  WARN add_initial_peers: zebra_network::config: no initial peers in the network config. Hint: you must configure at least one peer IP or DNS seeder to run Zebra, give it some previously cached peer IP addresses on disk, or make sure Zebra's listener port gets inbound connections.
+    2026-12-03T19:44:18.462657Z  INFO add_initial_peers: zebra_network::peer_set::initialize: connecting to initial peer set ipv4_peer_count=0 ipv6_peer_count=0
+    2026-12-03T19:44:18.462664Z  INFO add_initial_peers: zebra_network::peer_set::initialize: finished connecting to initial seed and disk cache peers handshake_success_total=0 handshake_error_total=0 outbound_connections=0
+    2026-12-03T19:44:18.462715Z  INFO zebra_network::peer_set::initialize: sending initial request for peers active_initial_peer_count=0
+    2026-12-03T19:44:18.462755Z  INFO zebrad::commands::start: initializing verifiers
+    2026-12-03T19:44:18.462796Z  INFO crawl_and_dial{new_peer_interval=30s}: zebra_network::peer_set::initialize: starting the peer address crawler crawl_new_peer_interval=30s outbound_connections=0
+    2026-12-03T19:44:18.463034Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: starting state checkpoint validation
+    2026-12-03T19:44:18.463151Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: state is not fully synced yet, remaining checkpoints will be verified during syncing
+    2026-12-03T19:44:18.463157Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: finished state checkpoint validation
+    2026-12-03T19:44:18.463325Z  INFO init{config=Config { checkpoint_sync: true } network=TcashRegtest}: zebra_consensus::router: initializing block verifier router tip=None max_checkpoint_height=Height(0)
+    2026-12-03T19:44:18.463384Z  INFO zebrad::commands::start: initializing syncer
+    2026-12-03T19:44:18.463432Z  INFO zebrad::commands::start: initializing mempool
+    2026-12-03T19:44:18.463513Z  INFO zebrad::commands::start: fully initializing inbound peer request handler
+    2026-12-03T19:44:18.463734Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:41069
+    2026-12-03T19:44:18.463746Z  WARN zebrad::commands::start: configure an indexer_listen_addr to start the indexer RPC server
+    2026-12-03T19:44:18.463751Z  INFO zebrad::commands::start: spawning block gossip task
+    2026-12-03T19:44:18.463759Z  INFO zebrad::commands::start: spawning block notify task
+    2026-12-03T19:44:18.463776Z  INFO zebrad::components::sync::gossip: initializing block gossip task
+    2026-12-03T19:44:18.463819Z  INFO zebrad::commands::start: spawning mempool queue checker task
+    2026-12-03T19:44:18.463826Z  INFO zebrad::commands::start: spawning mempool transaction gossip task
+    2026-12-03T19:44:18.463829Z  INFO zebrad::commands::start: spawning delete old databases task
+    2026-12-03T19:44:18.463842Z  INFO zebra_state::config: finished old database version cleanup task
+    2026-12-03T19:44:18.463851Z  INFO zebrad::commands::start: spawning progress logging task
+    2026-12-03T19:44:18.463855Z  INFO zebrad::commands::start: spawning tip block delay metrics task
+    2026-12-03T19:44:18.463858Z  INFO zebrad::commands::start: spawning process memory metrics task
+    2026-12-03T19:44:18.463861Z  INFO zebrad::commands::start: initializing health endpoints
+    2026-12-03T19:44:18.463864Z  INFO zebrad::commands::start: spawning end of support checking task
+    2026-12-03T19:44:18.463869Z  INFO zebrad::commands::start: spawning mempool crawler task
+    2026-12-03T19:44:18.463877Z  INFO zebrad::commands::start: spawning syncer task
+    2026-12-03T19:44:18.463889Z  INFO zebrad::components::mempool::queue_checker: initializing mempool queue checker task
+    2026-12-03T19:44:18.463894Z  INFO zebrad::components::mempool::gossip: initializing transaction gossip task
+    2026-12-03T19:44:18.463906Z  WARN zebrad::components::sync::progress: initial sync can't download and verify the genesis block. Hint: check your network connection, and your computer clock and time zone sync_percent=0.000 % current_height=None
+    2026-12-03T19:44:18.463923Z  INFO zebrad::components::sync::end_of_support: Starting end of support task
+    2026-12-03T19:44:18.463926Z  INFO zebrad::components::mempool::crawler: initializing mempool crawler task
+    2026-12-03T19:44:18.464046Z  INFO checkpoint: zebra_consensus::checkpoint: verified checkpoint range block_count=1 current_range=(Unbounded, Included(Height(0)))
+    2026-12-03T19:44:18.464055Z  INFO checkpoint: zebra_consensus::checkpoint: verified final checkpoint: starting full validation final_checkpoint_height=Height(0)
+    2026-12-03T19:44:18.538027Z  INFO zebrad::commands::start: spawned initial Zebra tasks
+    2026-12-03T19:44:18.538084Z  INFO sync:try_to_sync: zebrad::components::sync: starting sync, obtaining new tips state_tip=Some(Height(0))
+    2026-12-03T19:44:18.539330Z  INFO zebrad::components::sync::gossip: height=Height(0) hash=block::Hash("8d4917d2bc2eab1295747ab06a0a79db149bf3e48eaaad7f543965a5b0b1c680") is_block_submission=false log_msg="sending committed block broadcast"
+    2026-12-03T19:44:18.566680Z  INFO rpc_request{otel.kind="server" rpc.method="getrawmempool" rpc.system="jsonrpc"}: zebrad::components::mempool: activating mempool: Zebra is close to the tip tip_height=Height(0)
+
+    test integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated ... FAILED
+
+    failures:
+
+    failures:
+        integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 141 filtered out; finished in 0.76s
+
+  stderr ───
+    Error: 
+       0: stdout of command did not log any matches for the given regex,
+          within the unlimited command timeout
+
+    Match Regex:
+       [
+           "Opened Zcash protocol endpoint at",
+       ]
+
+    Command:
+       cd "/tmp/zebrad_testsfCNQoH" && TEMP="/tmp/.tmpxC132g" TMP="/tmp/.tmpxC132g" TMPDIR="/tmp/.tmpxC132g" "<repo>/zebra/target/release/zebrad" "-c" "/tmp/zebrad_testsfCNQoH/zebrad.toml" "start"
+
+    Exit Status:
+       command exited unsuccessfully with status code 1
+
+    <repo>/zebra/target/release/zebrad Unread Stderr:
+       error: zebrad fatal error: I/O operation failed: Regtest is a Zcash network, and this zebrad was built without the `zcash-networks` feature, so it only runs TCASH networks. Hint: set `network.network` to TcashMainnet, TcashTestnet or TcashRegtest. Zcash networks are for testing only: build zebrad with `--features zcash-networks` to use them
+
+
+      ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ BACKTRACE ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+       1: <color_eyre[38d1641e8d000f31]::config::EyreHook>::into_eyre_hook::{closure#0}<unknown>
+          at <unknown source file>:<unknown line>
+                                     ⋮ 1 frame hidden ⋮                               
+       3: expect_line_matching_regexes<tempfile::dir::TempDir, zebra_test::command::ChildOutput><unknown>
+          at <repo>/zebra/zebra-test/src/command.rs:1584
+       4: expect_line_matching_regex_set<tempfile::dir::TempDir, zebra_test::command::ChildOutput, &str><unknown>
+          at <repo>/zebra/zebra-test/src/command.rs:1505
+       5: expect_stdout_line_matches<tempfile::dir::TempDir, &str><unknown>
+          at <repo>/zebra/zebra-test/src/command.rs:1285
+       6: read_listen_addr_from_logs<unknown>
+          at <repo>/zebra/zebrad/tests/common/config.rs:175
+       7: {async_fn#0}<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1446
+       8: {async_block#0}<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1484
+       9: poll<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/future/future.rs:133
+      10: {closure#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/park.rs:376
+      11: with_budget<core::task::poll::Poll<core::result::Result<(), eyre::Report>>, tokio::runtime::park::{impl#4}::block_on::{closure_env#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/task/coop/mod.rs:167
+      12: budget<core::task::poll::Poll<core::result::Result<(), eyre::Report>>, tokio::runtime::park::{impl#4}::block_on::{closure_env#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/task/coop/mod.rs:133
+                                     ⋮ 1 frame hidden ⋮                               
+      14: block_on<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/context/blocking.rs:66
+      15: {closure#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/scheduler/multi_thread/mod.rs:90
+      16: enter_runtime<tokio::runtime::scheduler::multi_thread::{impl#0}::block_on::{closure_env#0}<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>>, core::result::Result<(), eyre::Report>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/context/runtime.rs:65
+      17: block_on<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/scheduler/multi_thread/mod.rs:89
+      18: block_on_inner<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/runtime.rs:381
+      19: block_on<core::pin::Pin<&mut dyn core::future::future::Future<Output=core::result::Result<(), eyre::Report>>>><unknown>
+          at <cargo-home>/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/runtime/runtime.rs:348
+      20: tcash_and_zcash_regtest_nodes_are_isolated<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1542
+      21: {closure#0}<unknown>
+          at <repo>/zebra/zebrad/tests/integration/tcash_e2e.rs:1425
+      22: call_once<zebrad_tests::integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated::{closure_env#0}, ()><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+                                     ⋮ 1 frame hidden ⋮                               
+      24: test[a219e1e8d32224be]::__rust_begin_short_backtrace::<core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>, fn() -> core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:701
+      25: <test[a219e1e8d32224be]::types::RunnableTest>::run<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/types.rs:147
+      26: test[a219e1e8d32224be]::run_test_in_process::{closure#0}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:724
+      27: <core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}> as core[62e902411887be45]::ops::function::FnOnce<()>>::call_once<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panic/unwind_safe.rs:275
+      28: std[c60ef17cbf7de79f]::panicking::catch_unwind::do_call::<core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}>, core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:573
+      29: std[c60ef17cbf7de79f]::panicking::catch_unwind::<core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>, core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:541
+      30: std[c60ef17cbf7de79f]::panic::catch_unwind::<core[62e902411887be45]::panic::unwind_safe::AssertUnwindSafe<test[a219e1e8d32224be]::run_test_in_process::{closure#0}>, core[62e902411887be45]::result::Result<(), alloc[2a0ada2ddd1fabff]::string::String>><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panic.rs:359
+                                     ⋮ 1 frame hidden ⋮                               
+      32: test[a219e1e8d32224be]::run_test::{closure#0}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:645
+      33: test[a219e1e8d32224be]::run_test::{closure#1}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/test/src/lib.rs:675
+      34: std[c60ef17cbf7de79f]::sys::backtrace::__rust_begin_short_backtrace::<test[a219e1e8d32224be]::run_test::{closure#1}, ()><unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/backtrace.rs:166
+      35: std[c60ef17cbf7de79f]::thread::lifecycle::spawn_unchecked::<test[a219e1e8d32224be]::run_test::{closure#1}, ()>::{closure#1}::{closure#0}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/thread/lifecycle.rs:70
+                                    ⋮ 4 frames hidden ⋮                               
+      40: std[c60ef17cbf7de79f]::thread::lifecycle::spawn_unchecked::<test[a219e1e8d32224be]::run_test::{closure#1}, ()>::{closure#1}<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/thread/lifecycle.rs:68
+                                     ⋮ 1 frame hidden ⋮                               
+      42: <alloc[2a0ada2ddd1fabff]::boxed::Box<dyn core[62e902411887be45]::ops::function::FnOnce<(), Output = ()> + core[62e902411887be45]::marker::Send> as core[62e902411887be45]::ops::function::FnOnce<()>>::call_once<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/boxed.rs:2395
+      43: <std[c60ef17cbf7de79f]::sys::thread::unix::Thread>::new::thread_start<unknown>
+          at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/thread/unix.rs:127
+
+    Run with COLORBT_SHOW_HIDDEN=1 environment variable to disable frame filtering.
+    Run with RUST_BACKTRACE=full to include source snippets.
+

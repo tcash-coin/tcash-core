@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1.12@sha256:93bfd3b68c109427185cd78b4779fc82b484b0b7618e36d0f104d4d801e66d25
+#
+# Build container for the separate GPU miner package tcash-nheqminer-cuda (PLAN-ONBOARDING §7.1;
+# release/build-cuda.sh, release/RELEASING.md "GPU miner package"). It is the release container's
+# base (release/Dockerfile.build: the same image digest and Debian snapshot) plus the NVIDIA CUDA
+# compiler and runtime from NVIDIA's Debian 12 repository.
+#
+# Pins: the base image by digest and Debian by snapshot, as in Dockerfile.build. NVIDIA's
+# repository has no snapshots: the CUDA release is pinned by package name (CUDA_SERIES), and the
+# exact package versions installed are recorded in the package's BUILD-INFO.txt. So this package is
+# reproducible only while NVIDIA serves the same packages; check-reproducible.sh does not cover it.
+#
+# CUDA 12 is the newest series that still compiles for Maxwell and Pascal (sm_50 to sm_61); the
+# package is built for those and for Volta through Hopper (sm_70 to sm_90, PTX for newer GPUs).
+# The CUDA runtime is linked dynamically (PLAN P44): cuda-cudart-dev provides libcudart.so for the
+# link and for the build's own CPU check; the package doesn't include it. cuda-cuobjdump lists the
+# GPU code the binary carries.
+
+# rust:1.100.0-bookworm (multi-arch index digest), as in Dockerfile.build.
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+ARG DEBIAN_SNAPSHOT=20261201T000000Z
+# The CUDA series (package suffix): 12-6 = CUDA 12.6.
+ARG CUDA_SERIES=12-6
+
+RUN rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*; \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT} bookworm main" \
+        > /etc/apt/sources.list; \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT} bookworm-updates main" \
+        >> /etc/apt/sources.list; \
+    echo "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT} bookworm-security main" \
+        >> /etc/apt/sources.list; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends cmake fasm libsodium-dev \
+        libboost-system-dev libboost-log-dev libboost-date-time-dev libboost-filesystem-dev \
+        libboost-thread-dev ca-certificates curl gnupg; \
+    rm -rf /var/lib/apt/lists/*
+
+# NVIDIA's repository key, checked by its fingerprint (NVIDIA's published CUDA repository key).
+ARG NVIDIA_KEY_FINGERPRINT=EB693B3035CD5710E231E123A4B469963BF863CC
+RUN curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/3bf863cc.pub \
+        | gpg --dearmor > /usr/share/keyrings/nvidia-cuda.gpg; \
+    gpg --show-keys --with-colons /usr/share/keyrings/nvidia-cuda.gpg \
+        | grep -q "^fpr:::::::::${NVIDIA_KEY_FINGERPRINT}:"; \
+    echo "deb [signed-by=/usr/share/keyrings/nvidia-cuda.gpg] https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/ /" \
+        > /etc/apt/sources.list.d/cuda.list; \
+    apt-get -o Acquire::Retries=5 update; \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+        "cuda-nvcc-${CUDA_SERIES}" "cuda-cudart-dev-${CUDA_SERIES}" "cuda-driver-dev-${CUDA_SERIES}" \
+        "cuda-cuobjdump-${CUDA_SERIES}"; \
+    rm -rf /var/lib/apt/lists/* /var/log/* /var/cache/ldconfig/aux-cache
+
+ENV PATH=/usr/local/cuda/bin:${PATH}
+
+RUN mkdir -m 1777 /build /out
+ENV LC_ALL=C.UTF-8 TZ=UTC
+WORKDIR /build

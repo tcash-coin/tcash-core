@@ -1,0 +1,2 @@
+zebrad::zebrad-tests integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results
+zebrad::zebrad-tests integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated

@@ -1,0 +1,14 @@
+upstream/
+target/
+baseline/*.log
+baseline/old/
+baseline/status.txt
+baseline/*.xml
+release/dist/
+release/repro/
+release/dist-macos/
+release/repro-macos/
+
+# A #[should_panic] proptest (peer_set::set::tests::prop::panics_when_broadcasting_to_no_peers) rewrites
+# this file on every full Zebra run; never commit it (CLAUDE.md rule 4).
+zebra/zebra-network/proptest-regressions/peer_set/set/tests/prop.txt

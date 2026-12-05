@@ -1,0 +1,1633 @@
+//! Tests for types and functions for the `getblocktemplate` RPC.
+
+use anyhow::anyhow;
+use std::iter;
+use zebra_chain::amount::Amount;
+
+use strum::IntoEnumIterator;
+use zcash_keys::address::Address;
+
+use zebra_chain::parameters::testnet::ConfiguredFundingStreamRecipient;
+
+use zebra_chain::{
+    block::Height,
+    parameters::{
+        subsidy::FundingStreamReceiver::{Deferred, Ecc, MajorGrants, ZcashFoundation},
+        testnet::{self, ConfiguredActivationHeights, ConfiguredFundingStreams},
+        Network, NetworkUpgrade,
+    },
+    serialization::ZcashDeserializeInto,
+    transaction::Transaction,
+};
+
+use crate::client::TransactionTemplate;
+use crate::config::mining::{default_miner_address, MinerAddressType};
+
+use super::MinerParams;
+
+/// PoW test networks can restart a stalled chain, but must still be synchronized.
+#[test]
+fn mining_requires_sync_but_only_mainnet_requires_a_recent_tip() {
+    use zebra_chain::{chain_sync_status::MockSyncStatus, chain_tip::mock::MockChainTip};
+
+    let (tip, sender) = MockChainTip::new();
+    let mut sync = MockSyncStatus::default();
+    sender.send_best_tip_height(Height(1_000_000));
+
+    let custom_testnet = testnet::Parameters::build()
+        .with_network_name("MiningTestnet")
+        .expect("custom network name is valid")
+        .to_network()
+        .expect("custom Testnet parameters are valid");
+    for network in [
+        Network::Mainnet,
+        Network::new_default_testnet(),
+        custom_testnet,
+    ] {
+        assert!(!network.disable_pow());
+        for (age, close, valid) in [
+            (chrono::Duration::minutes(1), true, true),
+            (chrono::Duration::hours(3), true, !network.is_mainnet()),
+            (chrono::Duration::days(3650), true, !network.is_mainnet()),
+            (chrono::Duration::minutes(1), false, false),
+            (chrono::Duration::hours(3), false, false),
+        ] {
+            sender.send_best_tip_block_time(chrono::Utc::now() - age);
+            sync.set_is_close_to_tip(close);
+            assert_eq!(
+                super::check_synced_to_tip(&network, tip.clone(), sync.clone()).is_ok(),
+                valid,
+                "{network:?}, age {age}, sync status {close}",
+            );
+        }
+    }
+
+    let regtest = Network::new_regtest(Default::default());
+    let pow_disabled = testnet::Parameters::build()
+        .with_disable_pow(true)
+        .to_network()
+        .expect("PoW-disabled Testnet parameters are valid");
+    for network in [regtest, pow_disabled] {
+        let (empty_tip, _sender) = MockChainTip::new();
+        assert!(super::check_synced_to_tip(&network, empty_tip, sync.clone()).is_ok());
+    }
+}
+
+/// Zcash Mainnet requires a recent tip; TCASH Mainnet and Testnet don't (PLAN P17, audit FA-01),
+/// but all of them still require the peer-based sync status. TCASH Regtest skips the check
+/// because PoW is disabled.
+#[test]
+fn tcash_mining_sync_requirements() {
+    use zebra_chain::{chain_sync_status::MockSyncStatus, chain_tip::mock::MockChainTip};
+
+    let (tip, sender) = MockChainTip::new();
+    let mut sync = MockSyncStatus::default();
+    sender.send_best_tip_height(Height(1_000));
+
+    for (network, requires_recent_tip) in [
+        (Network::Mainnet, true),
+        (Network::new_tcash_mainnet(), false),
+        (Network::new_tcash_testnet(), false),
+    ] {
+        assert!(!network.disable_pow());
+        for (age, close, valid) in [
+            (chrono::Duration::minutes(1), true, true),
+            (chrono::Duration::hours(3), true, !requires_recent_tip),
+            (chrono::Duration::days(30), true, !requires_recent_tip),
+            (chrono::Duration::minutes(1), false, false),
+            (chrono::Duration::hours(3), false, false),
+        ] {
+            sender.send_best_tip_block_time(chrono::Utc::now() - age);
+            sync.set_is_close_to_tip(close);
+            assert_eq!(
+                super::check_synced_to_tip(&network, tip.clone(), sync.clone()).is_ok(),
+                valid,
+                "{network:?}, age {age}, sync status {close}",
+            );
+        }
+    }
+
+    let tcash_regtest = Network::new_tcash_regtest();
+    assert!(tcash_regtest.disable_pow());
+    let (empty_tip, _sender) = MockChainTip::new();
+    assert!(super::check_synced_to_tip(&tcash_regtest, empty_tip, sync).is_ok());
+}
+
+/// Dependency metadata uses the final template order and lists each parent only once.
+#[test]
+fn template_reports_selected_transaction_dependencies() {
+    use zebra_chain::{
+        block,
+        serialization::DateTime32,
+        transaction::{self, LockTime, VerifiedUnminedTx},
+        transparent::{Input, OutPoint, Output, Script},
+        work::difficulty::{CompactDifficulty, ExpandedDifficulty, U256},
+    };
+    use zebra_node_services::mempool::TransactionDependencies;
+    use zebra_state::GetBlockTemplateChainInfo;
+
+    use super::{zip317::select_mempool_transactions, BlockTemplateResponse, CoinbaseCache};
+    use crate::methods::types::long_poll::LongPollInput;
+
+    let net = Network::new_regtest(testnet::RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let transaction = |outpoints: Vec<OutPoint>, output_value: u64| {
+        let tx = Transaction::test_v5(
+            NetworkUpgrade::Nu7,
+            outpoints
+                .into_iter()
+                .map(|outpoint| Input::PrevOut {
+                    outpoint,
+                    unlock_script: Script::new(&[]),
+                    sequence: u32::MAX,
+                })
+                .collect(),
+            vec![
+                Output {
+                    value: output_value.try_into().unwrap(),
+                    lock_script: Script::new(&[0x51]),
+                };
+                2
+            ],
+            LockTime::unlocked(),
+            Height(100),
+        );
+        VerifiedUnminedTx::new(
+            std::sync::Arc::new(tx).into(),
+            10_000u64.try_into().unwrap(),
+            0,
+            0,
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let parent = transaction(
+        vec![OutPoint::from_usize(transaction::Hash([1; 32]), 0)],
+        50_000,
+    );
+    let unrelated = transaction(
+        vec![OutPoint::from_usize(transaction::Hash([2; 32]), 0)],
+        50_000,
+    );
+    let parent_hash = parent.transaction.id.mined_id();
+    let parent_outputs = vec![
+        OutPoint::from_usize(parent_hash, 0),
+        OutPoint::from_usize(parent_hash, 1),
+    ];
+    let child = transaction(parent_outputs.clone(), 45_000);
+    let child_hash = child.transaction.id.mined_id();
+    let mut dependencies = TransactionDependencies::default();
+    dependencies.add(child_hash, parent_outputs);
+    let height = Height(11);
+    let miner_params = MinerParams::from(
+        Address::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Transparent)
+                .expect("Zcash networks have default miner addresses"),
+        )
+        .unwrap(),
+    );
+    let selected = select_mempool_transactions(
+        &net,
+        height,
+        &miner_params,
+        vec![child, unrelated, parent],
+        dependencies,
+        None,
+        Some(Amount::zero()),
+    );
+    let chain_info = GetBlockTemplateChainInfo {
+        expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
+        chain_value_pools: Default::default(),
+        tip_height: Height(10),
+        tip_hash: block::Hash([3; 32]),
+        cur_time: DateTime32::from(1_700_000_000),
+        min_time: DateTime32::from(1_699_999_999),
+        max_time: DateTime32::from(1_700_000_001),
+        chain_history_root: Some([4; 32].into()),
+    };
+    let long_poll_id = LongPollInput::new(
+        chain_info.tip_height,
+        chain_info.tip_hash,
+        chain_info.max_time,
+        iter::empty(),
+    )
+    .generate_id();
+    let template = BlockTemplateResponse::new_internal(
+        &net,
+        &CoinbaseCache::default(),
+        &miner_params,
+        &chain_info,
+        long_poll_id,
+        selected,
+        None,
+    );
+    let [parent_index, child_index] = [parent_hash, child_hash].map(|hash| {
+        template
+            .transactions
+            .iter()
+            .position(|tx| tx.hash == hash)
+            .unwrap()
+    });
+    let json = serde_json::to_value(&template).unwrap();
+    assert!(parent_index < child_index);
+    assert_eq!(
+        json["transactions"][parent_index]["depends"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        json["transactions"][child_index]["depends"],
+        serde_json::json!([parent_index + 1])
+    );
+}
+
+/// Tests that coinbase transactions can be generated.
+///
+/// The shielded outputs need proofs, so this test needs to be run with the `--release` flag.
+#[test]
+#[ignore]
+fn coinbase() -> anyhow::Result<()> {
+    let regtest = testnet::Parameters::build()
+        .with_slow_start_interval(Height::MIN)
+        .with_activation_heights(ConfiguredActivationHeights {
+            overwinter: Some(1),
+            sapling: Some(2),
+            blossom: Some(3),
+            heartwood: Some(4),
+            canopy: Some(5),
+            nu5: Some(6),
+            nu6: Some(7),
+            nu6_1: Some(8),
+            nu7: Some(9),
+            ..Default::default()
+        })?
+        .with_funding_streams(vec![
+            ConfiguredFundingStreams {
+                height_range: Some(Height(1)..Height(7)),
+                recipients: Some(vec![
+                    ConfiguredFundingStreamRecipient::new_for(Ecc),
+                    ConfiguredFundingStreamRecipient::new_for(ZcashFoundation),
+                    ConfiguredFundingStreamRecipient::new_for(MajorGrants),
+                ]),
+            },
+            ConfiguredFundingStreams {
+                // NU6 replaces ECC and ZF payments with the deferred stream.
+                height_range: Some(Height(7)..Height(100)),
+                recipients: Some(vec![
+                    ConfiguredFundingStreamRecipient::new_for(MajorGrants),
+                    ConfiguredFundingStreamRecipient {
+                        receiver: Deferred,
+                        numerator: 12,
+                        addresses: None,
+                    },
+                ]),
+            },
+        ])
+        .to_network()?;
+
+    for net in Network::iter().chain(iter::once(regtest)) {
+        for nu in NetworkUpgrade::iter().filter(|nu| nu >= &NetworkUpgrade::Sapling) {
+            if let Some(height) = nu.activation_height(&net) {
+                for addr_type in MinerAddressType::iter() {
+                    let addr = Address::decode(
+                        &net,
+                        default_miner_address(net.kind(), &addr_type)
+                            .expect("Zcash networks have default miner addresses"),
+                    )
+                    .ok_or(anyhow!("hard-coded addr must be valid"))?;
+
+                    // Build expensive shielded proofs on Mainnet at every upgrade. Keep transparent
+                    // coinbases on every network to cover their subsidy, funding-stream, and
+                    // lockbox rules.
+                    if addr_type != MinerAddressType::Transparent && net.is_a_test_network() {
+                        continue;
+                    }
+
+                    TransactionTemplate::new_coinbase_with_parent_pools(
+                        &net,
+                        height,
+                        &MinerParams::from(addr),
+                        Amount::zero(),
+                        Some(Amount::zero()),
+                    )?
+                    .data()
+                    .as_ref()
+                    // Deserialization contains checks for elementary consensus rules, which must
+                    // pass.
+                    .zcash_deserialize_into::<Transaction>()?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The Zebra marker is always prepended, and `extra_coinbase_data` can't exceed the limit.
+#[test]
+fn coinbase_tag_and_limit() {
+    use zcash_address::ZcashAddress;
+
+    use crate::config::mining::{
+        Config, ExtraCoinbaseData, MAX_USER_COINBASE_DATA_LEN, ZEBRA_COINBASE_MARKER,
+        ZEBRA_COINBASE_SEPARATOR,
+    };
+
+    // `ExtraCoinbaseData` accepts data up to the limit and rejects one byte over. Its `Deserialize`
+    // impl delegates here, so an oversized `mining.extra_coinbase_data` makes the config fail to
+    // load and the node refuse to start.
+    assert!(ExtraCoinbaseData::try_from("x".repeat(MAX_USER_COINBASE_DATA_LEN)).is_ok());
+    assert!(ExtraCoinbaseData::try_from("x".repeat(MAX_USER_COINBASE_DATA_LEN + 1)).is_err());
+
+    let net = Network::Mainnet;
+    let addr: ZcashAddress = default_miner_address(net.kind(), &MinerAddressType::Transparent)
+        .expect("Zcash networks have default miner addresses")
+        .parse()
+        .expect("default miner address parses");
+
+    let params = |extra: Option<ExtraCoinbaseData>| {
+        MinerParams::new(
+            &net,
+            Config {
+                miner_address: Some(addr.clone()),
+                extra_coinbase_data: extra,
+                ..Default::default()
+            },
+        )
+    };
+
+    // The marker is prepended whether or not `extra_coinbase_data` is set, so every block Zebra
+    // builds is tagged. Without extra data, the coinbase data is exactly the marker.
+    let untagged = params(None).expect("valid config");
+    let untagged = untagged.data().as_ref().expect("marker is always present");
+    assert_eq!(
+        untagged.value().as_slice(),
+        ZEBRA_COINBASE_MARKER.as_bytes()
+    );
+
+    // With extra data, the marker and separator precede it.
+    let tag = ExtraCoinbaseData::try_from("/pool/".to_string()).expect("within the limit");
+    let tagged = params(Some(tag)).expect("valid config");
+    let tagged = tagged.data().as_ref().expect("marker is always present");
+    assert_eq!(
+        tagged.value().as_slice(),
+        [ZEBRA_COINBASE_MARKER, ZEBRA_COINBASE_SEPARATOR, "/pool/"]
+            .concat()
+            .as_bytes()
+    );
+}
+
+/// Tests that the coinbase cache reuses a previously built coinbase for the same height and fees,
+/// so a short-polling miner doesn't re-run the shielded-coinbase proof on every request.
+#[test]
+fn coinbase_cache_reuses_built_coinbase() {
+    use super::CoinbaseCache;
+
+    let net = Network::Mainnet;
+    let height = NetworkUpgrade::Nu5
+        .activation_height(&net)
+        .expect("Nu5 is active on Mainnet");
+    let miner_params = MinerParams::from(
+        Address::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Sapling)
+                .expect("Zcash networks have default miner addresses"),
+        )
+        .expect("hard-coded Sapling address is valid"),
+    );
+    let fee = Amount::zero();
+
+    let build = || {
+        TransactionTemplate::new_coinbase(&net, height, &miner_params, fee)
+            .expect("valid coinbase tx")
+    };
+
+    // A shielded coinbase carries a randomized proof, so two fresh builds differ. Identical bytes
+    // therefore prove the cache returned a reused transaction rather than rebuilding it.
+    let coinbase = build();
+    assert_ne!(
+        build(),
+        coinbase,
+        "fresh shielded coinbases differ (randomized proof)"
+    );
+
+    let cache = CoinbaseCache::default();
+    assert!(
+        cache.get(height, fee, None).is_none(),
+        "an empty cache misses"
+    );
+
+    cache.store(height, fee, None, coinbase.clone());
+    assert_eq!(
+        cache.get(height, fee, None),
+        Some(coinbase.clone()),
+        "a cache hit reuses the stored coinbase",
+    );
+
+    // A different height key misses, so the next request rebuilds.
+    let next_height = height.next().expect("height is below Height::MAX");
+    assert!(
+        cache.get(next_height, fee, None).is_none(),
+        "a different height misses"
+    );
+}
+
+/// Verifies the fix for #10907: the multi-entry coinbase cache retains both the zero-fee fake
+/// coinbase (used for ZIP-317 weight sizing) and the real-fee coinbase simultaneously, so
+/// `getblocktemplate` doesn't rebuild shielded proofs on every short-poll.
+#[test]
+fn coinbase_cache_retains_both_fake_and_real_fee_entries() {
+    use super::CoinbaseCache;
+
+    let height = Height(1_000_000);
+    let zero_fee = Amount::zero();
+    let real_fee: Amount<zebra_chain::amount::NonNegative> =
+        Amount::try_from(10_000).expect("valid amount");
+
+    let cache = CoinbaseCache::default();
+
+    // Simulate what getblocktemplate does: store a fake coinbase at zero fee (ZIP-317 sizing),
+    // then store the real coinbase at the actual fee.
+    let fake_coinbase = TransactionTemplate::new_coinbase(
+        &Network::Mainnet,
+        height,
+        &MinerParams::from(
+            Address::decode(
+                &Network::Mainnet,
+                default_miner_address(
+                    zebra_chain::parameters::NetworkKind::Mainnet,
+                    &MinerAddressType::Sapling,
+                )
+                .expect("Zcash networks have default miner addresses"),
+            )
+            .unwrap(),
+        ),
+        zero_fee,
+    )
+    .unwrap();
+
+    let real_coinbase = TransactionTemplate::new_coinbase(
+        &Network::Mainnet,
+        height,
+        &MinerParams::from(
+            Address::decode(
+                &Network::Mainnet,
+                default_miner_address(
+                    zebra_chain::parameters::NetworkKind::Mainnet,
+                    &MinerAddressType::Sapling,
+                )
+                .expect("Zcash networks have default miner addresses"),
+            )
+            .unwrap(),
+        ),
+        real_fee,
+    )
+    .unwrap();
+
+    cache.store(height, zero_fee, None, fake_coinbase.clone());
+    cache.store(height, real_fee, None, real_coinbase.clone());
+
+    // Both entries coexist — the zero-fee sizing coinbase survives the real-fee store.
+    assert_eq!(
+        cache.get(height, zero_fee, None),
+        Some(fake_coinbase),
+        "zero-fee fake coinbase should still be cached after storing real-fee coinbase"
+    );
+    assert_eq!(
+        cache.get(height, real_fee, None),
+        Some(real_coinbase),
+        "real-fee coinbase should be cached"
+    );
+
+    // Height transition: a request at the new height evicts stale entries before building.
+    let next_height = Height(height.0 + 1);
+    let next_coinbase = TransactionTemplate::new_coinbase(
+        &Network::Mainnet,
+        next_height,
+        &MinerParams::from(
+            Address::decode(
+                &Network::Mainnet,
+                default_miner_address(
+                    zebra_chain::parameters::NetworkKind::Mainnet,
+                    &MinerAddressType::Sapling,
+                )
+                .expect("Zcash networks have default miner addresses"),
+            )
+            .unwrap(),
+        ),
+        zero_fee,
+    )
+    .unwrap();
+
+    cache.select(next_height, None);
+    assert!(cache.get(next_height, zero_fee, None).is_none());
+    cache.store(next_height, zero_fee, None, next_coinbase.clone());
+    assert_eq!(
+        cache.get(next_height, zero_fee, None),
+        Some(next_coinbase),
+        "new-height entry should be cached"
+    );
+    assert!(
+        cache.get(height, zero_fee, None).is_none(),
+        "old-height entry should be evicted"
+    );
+}
+
+/// A proof started before a same-height reorg must not evict the new parent's coinbases.
+#[test]
+fn coinbase_cache_discards_late_old_parent_builds() {
+    use super::CoinbaseCache;
+
+    let network = Network::new_regtest(testnet::RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(1),
+            ..Default::default()
+        },
+        nsm_reissuance_height: Some(Height(1)),
+        ..Default::default()
+    });
+    let height = Height(10);
+    let parent = Some(Amount::try_from(1_000_000_000u64).unwrap());
+    let other_parent = Some(Amount::try_from(2_000_000_000u64).unwrap());
+    let fee = Amount::zero();
+    let miner_params = MinerParams::from(
+        Address::decode(
+            &network,
+            default_miner_address(network.kind(), &MinerAddressType::Transparent)
+                .expect("Zcash networks have default miner addresses"),
+        )
+        .unwrap(),
+    );
+    let build = |parent| {
+        TransactionTemplate::new_coinbase_with_parent_pools(
+            &network,
+            height,
+            &miner_params,
+            fee,
+            parent,
+        )
+        .unwrap()
+    };
+    let cache = CoinbaseCache::default();
+    cache.select(height, parent);
+    let old_coinbase = build(parent);
+    cache.select(height, other_parent);
+    let current_coinbase = build(other_parent);
+    assert_ne!(old_coinbase, current_coinbase);
+    cache.store(height, fee, other_parent, current_coinbase.clone());
+    cache.store(height, fee, parent, old_coinbase);
+    assert!(cache.get(height, fee, parent).is_none());
+    assert_eq!(
+        cache.get(height, fee, other_parent),
+        Some(current_coinbase),
+        "finishing an old proof must not evict the active parent's reusable coinbase",
+    );
+}
+
+/// Verifies that fee churn beyond the cache cap (4 entries) evicts stale nonzero-fee entries
+/// while preserving the zero-fee sizing coinbase. Without this, the cap would clear the
+/// entire map — including the zero-fee entry — recreating the original #10907 churn.
+#[test]
+fn coinbase_cache_preserves_zero_fee_entry_at_capacity() {
+    use super::CoinbaseCache;
+
+    let height = Height(2_000_000);
+    let zero_fee = Amount::zero();
+    let cache = CoinbaseCache::default();
+
+    let miner_params = MinerParams::from(
+        Address::decode(
+            &Network::Mainnet,
+            default_miner_address(
+                zebra_chain::parameters::NetworkKind::Mainnet,
+                &MinerAddressType::Sapling,
+            )
+            .expect("Zcash networks have default miner addresses"),
+        )
+        .unwrap(),
+    );
+
+    let make_coinbase = |fee: Amount<zebra_chain::amount::NonNegative>| {
+        TransactionTemplate::new_coinbase(&Network::Mainnet, height, &miner_params, fee).unwrap()
+    };
+
+    // Store the zero-fee sizing coinbase first.
+    let fake_coinbase = make_coinbase(zero_fee);
+    cache.store(height, zero_fee, None, fake_coinbase.clone());
+
+    // Reuse one shielded coinbase transaction across distinct fee keys to avoid generating
+    // a proof for each entry. Eviction depends only on the keys, so the transaction's fee
+    // need not match each key. Keep it distinct from the zero-fee entry to detect replacement.
+    let paid_coinbase = make_coinbase(Amount::try_from(1_000).expect("valid amount"));
+    for i in 1..=5u64 {
+        let fee = Amount::try_from(i * 1_000).expect("valid amount");
+        cache.store(height, fee, None, paid_coinbase.clone());
+        assert!(
+            cache
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .transactions
+                .len()
+                <= 4
+        );
+    }
+
+    // The zero-fee entry must survive eviction at capacity.
+    assert_eq!(
+        cache.get(height, zero_fee, None),
+        Some(fake_coinbase.clone()),
+        "zero-fee sizing coinbase must survive fee churn at capacity"
+    );
+
+    // Updating an existing key at capacity should not trigger eviction.
+    let fee_5k: Amount<zebra_chain::amount::NonNegative> =
+        Amount::try_from(5_000).expect("valid amount");
+    let updated_coinbase = make_coinbase(fee_5k);
+    cache.store(height, fee_5k, None, updated_coinbase.clone());
+    assert_eq!(
+        cache.get(height, fee_5k, None),
+        Some(updated_coinbase),
+        "updating an existing key should replace in place"
+    );
+    assert_eq!(
+        cache.get(height, zero_fee, None),
+        Some(fake_coinbase),
+        "zero-fee entry must still be present after in-place update"
+    );
+}
+
+/// From NU6.3 onward, a shielded coinbase paid to a Unified miner address with an Orchard
+/// receiver routes newly minted value into the Ironwood pool, not the Orchard pool, and remains
+/// recoverable with the consensus-required all-zero outgoing viewing key.
+#[test]
+fn coinbase_at_nu6_3_routes_shielded_output_to_ironwood() {
+    let net = Network::new_default_testnet();
+    let height = NetworkUpgrade::Nu6_3
+        .activation_height(&net)
+        .expect("Nu6.3 is scheduled on Testnet");
+    let miner_params = MinerParams::from(
+        Address::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Unified)
+                .expect("Zcash networks have default miner addresses"),
+        )
+        .expect("hard-coded Unified address is valid"),
+    );
+
+    let template = TransactionTemplate::new_coinbase(&net, height, &miner_params, Amount::zero())
+        .expect("valid coinbase tx");
+    let coinbase: Transaction = template.data.as_ref().zcash_deserialize_into().unwrap();
+
+    // The coinbase is a v6 transaction with Ironwood shielded data and no Orchard shielded data.
+    // ZIP-229: from NU6.3, coinbase MUST have an empty Orchard component.
+    assert_eq!(coinbase.version(), 6, "coinbase is v6 at NU6.3");
+    assert!(
+        coinbase.has_ironwood_shielded_data(),
+        "coinbase creates an Ironwood output"
+    );
+    assert!(
+        !coinbase.has_orchard_shielded_data(),
+        "coinbase must not create Orchard components on NU6.3"
+    );
+    zebra_consensus::transaction::check::coinbase_outputs_are_decryptable(&coinbase, &net, height)
+        .expect("Ironwood coinbase output is recoverable with the zero outgoing viewing key");
+}
+
+/// Coinbase fee metadata reports the value collected, with ZIP 235 rounded once per block.
+#[test]
+fn coinbase_fee_metadata_matches_collected_fees() {
+    use zcash_transparent::address::TransparentAddress;
+    use zebra_chain::parameters::{subsidy::scheduled_block_subsidy, testnet::RegtestParameters};
+
+    let _init_guard = zebra_test::init();
+    let net = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(10),
+            ..Default::default()
+        },
+        nsm_reissuance_height: Some(Height(12)),
+        ..Default::default()
+    });
+    let miner = MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    for height in [Height(9), Height(10)] {
+        let subsidy = scheduled_block_subsidy(height, &net).unwrap().zatoshis();
+        // 20,002 can be two 10,001-zatoshi fees: per-transaction rounding would yield 8,002.
+        for (gross, after_nu7) in [(0, 0), (1, 1), (2, 1), (10_000, 4_000), (20_002, 8_001)] {
+            let collected = if height == Height(9) {
+                gross
+            } else {
+                after_nu7
+            };
+            let template =
+                TransactionTemplate::new_coinbase(&net, height, &miner, gross.try_into().unwrap())
+                    .unwrap();
+            let coinbase: Transaction = template.data.as_ref().zcash_deserialize_into().unwrap();
+            let paid = coinbase
+                .outputs()
+                .iter()
+                .map(|output| output.value.zatoshis())
+                .sum::<i64>();
+            assert_eq!(paid - subsidy, collected);
+            assert_eq!(template.fee.zatoshis(), -collected);
+        }
+    }
+}
+
+/// From the NSM reissuance height, the coinbase pays the block subsidy computed
+/// from the parent block's chain value pools, and can't be built without them.
+#[test]
+fn coinbase_pays_nsm_subsidy() {
+    use zcash_transparent::address::TransparentAddress;
+    use zebra_chain::{
+        amount::NonNegative,
+        parameters::{
+            subsidy::{additional_block_subsidy, nsm_fee_contribution, scheduled_block_subsidy},
+            testnet::RegtestParameters,
+        },
+    };
+    use zebra_consensus::error::TransactionError;
+
+    use super::CoinbaseCache;
+
+    let _init_guard = zebra_test::init();
+
+    let initial_seed = Amount::<NonNegative>::try_from(2_000_000_000u64).unwrap();
+    let net = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu5: Some(1),
+            nu6: Some(1),
+            nu6_3: Some(1),
+            nu7: Some(10),
+            ..Default::default()
+        },
+        initial_nsm_value_balance: Some(initial_seed),
+        nsm_reissuance_height: Some(Height(10)),
+        ..Default::default()
+    });
+    let miner_params =
+        MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    let fee = Amount::<NonNegative>::try_from(1_000).unwrap();
+
+    let miner_output = |height, parent_nsm_value_balance| {
+        let template = TransactionTemplate::new_coinbase_with_parent_pools(
+            &net,
+            height,
+            &miner_params,
+            fee,
+            parent_nsm_value_balance,
+        )
+        .expect("valid coinbase tx");
+        let coinbase: Transaction = template.data.as_ref().zcash_deserialize_into().unwrap();
+        assert_eq!(coinbase.outputs().len(), 1);
+        coinbase.outputs()[0].value()
+    };
+
+    let height = Height(12);
+    let nsm_value_balance = Amount::<NonNegative>::try_from(1_000_000_000_i64).unwrap();
+
+    // Before activation, the parent's NSM value balance doesn't affect the coinbase.
+    let before = Height(9);
+    let scheduled = (scheduled_block_subsidy(before, &net).unwrap() + fee).unwrap();
+    assert_eq!(miner_output(before, None), scheduled);
+    assert_eq!(miner_output(before, Some(nsm_value_balance)), scheduled);
+    // The explicit seed is available at activation even though the stored parent balance is zero.
+    let activation = Height(10);
+    let activation_subsidy = (scheduled_block_subsidy(activation, &net).unwrap()
+        + additional_block_subsidy(activation, &net, initial_seed))
+    .unwrap();
+    assert_eq!(
+        miner_output(activation, Some(Amount::zero())),
+        (activation_subsidy + Amount::try_from(400).unwrap()).unwrap(),
+    );
+
+    let subsidy = (scheduled_block_subsidy(height, &net).unwrap()
+        + additional_block_subsidy(height, &net, nsm_value_balance))
+    .unwrap();
+    // From NU7 activation the miner gets only the fees ZIP 235 leaves in circulation.
+    let miner_fees = (fee - nsm_fee_contribution(height, &net, fee)).unwrap();
+    assert_eq!(miner_fees, Amount::<NonNegative>::try_from(400).unwrap());
+    assert_eq!(
+        miner_output(height, Some(nsm_value_balance)),
+        (subsidy + miner_fees).unwrap()
+    );
+
+    assert!(matches!(
+        TransactionTemplate::new_coinbase(&net, height, &miner_params, fee),
+        Err(TransactionError::Subsidy(_))
+    ));
+
+    // The coinbase cache doesn't reuse a coinbase built after a different parent.
+    let coinbase = TransactionTemplate::new_coinbase_with_parent_pools(
+        &net,
+        height,
+        &miner_params,
+        fee,
+        Some(nsm_value_balance),
+    )
+    .unwrap();
+    let cache = CoinbaseCache::default();
+    cache.store(height, fee, Some(nsm_value_balance), coinbase.clone());
+    assert_eq!(
+        cache.get(height, fee, Some(nsm_value_balance)),
+        Some(coinbase)
+    );
+    assert!(cache.get(height, fee, Some(Amount::zero())).is_none());
+}
+
+/// The offset of the nonce in a serialized block header: it follows the version, the previous
+/// block hash, the Merkle root, the block commitments, the time and the difficulty threshold.
+const HEADER_NONCE_OFFSET: usize = 4 + 32 + 32 + 32 + 4 + 4;
+
+/// Returns the bytes of a block with several transactions.
+fn proposal_bytes() -> Vec<u8> {
+    zebra_test::vectors::BLOCK_MAINNET_1687107_BYTES.to_vec()
+}
+
+/// A solved block gets the decoded transactions of the validated proposal with the same
+/// transaction bytes, and is the block that the decoder returns for its bytes.
+#[test]
+fn solved_block_reuses_validated_proposal_transactions() {
+    use std::sync::Arc;
+
+    use zebra_chain::block::Block;
+
+    use super::proposal::ProposalTransactions;
+
+    let _init_guard = zebra_test::init();
+
+    let proposal_bytes = proposal_bytes();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+    assert!(proposal.transactions.len() > 1);
+
+    let proposals = ProposalTransactions::default();
+    assert_eq!(
+        proposals.block_with_validated_transactions(&proposal_bytes),
+        None,
+        "a block that wasn't validated as a proposal is left for the decoder",
+    );
+
+    proposals.insert(proposal.clone(), &proposal_bytes);
+
+    // Solving a proposal only changes the nonce and solution in its header.
+    let mut solved_bytes = proposal_bytes.clone();
+    solved_bytes[HEADER_NONCE_OFFSET] ^= 1;
+
+    let solved = proposals
+        .block_with_validated_transactions(&solved_bytes)
+        .expect("a solved block has the transaction bytes of its proposal");
+    let decoded: Block = solved_bytes
+        .zcash_deserialize_into()
+        .expect("only the nonce changed");
+
+    assert_eq!(solved, decoded);
+    assert_ne!(solved.hash(), proposal.hash());
+    assert!(
+        solved
+            .transactions
+            .iter()
+            .zip(&proposal.transactions)
+            .all(|(solved, proposal)| Arc::ptr_eq(solved, proposal)),
+        "the proposal's transactions are reused rather than decoded again",
+    );
+}
+
+/// Bytes that differ from a validated proposal after the header are left for the decoder, so
+/// their transactions are never assumed.
+#[test]
+fn solved_block_requires_the_exact_transaction_bytes() {
+    use std::sync::Arc;
+
+    use zebra_chain::block::{Block, MAX_BLOCK_BYTES};
+
+    use super::proposal::ProposalTransactions;
+
+    let _init_guard = zebra_test::init();
+
+    let proposal_bytes = proposal_bytes();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+
+    let proposals = ProposalTransactions::default();
+    proposals.insert(proposal.clone(), &proposal_bytes);
+
+    let mut changed_transaction = proposal_bytes.clone();
+    *changed_transaction.last_mut().expect("a block has bytes") ^= 1;
+    assert_eq!(
+        proposals.block_with_validated_transactions(&changed_transaction),
+        None
+    );
+
+    let missing_byte = &proposal_bytes[..proposal_bytes.len() - 1];
+    assert_eq!(
+        proposals.block_with_validated_transactions(missing_byte),
+        None
+    );
+
+    let mut extra_byte = proposal_bytes.clone();
+    extra_byte.push(0);
+    assert_eq!(
+        proposals.block_with_validated_transactions(&extra_byte),
+        None
+    );
+
+    let header_only = &proposal_bytes[..HEADER_NONCE_OFFSET];
+    assert_eq!(
+        proposals.block_with_validated_transactions(header_only),
+        None
+    );
+    assert_eq!(proposals.block_with_validated_transactions(&[]), None);
+
+    // The decoder rejects bytes past the block size limit, so they are left for it, even when
+    // they match a proposal that was kept with them.
+    let mut oversized = proposal_bytes.clone();
+    oversized.resize(
+        usize::try_from(MAX_BLOCK_BYTES).expect("the block size limit fits in memory") + 1,
+        0,
+    );
+    proposals.insert(proposal, &oversized);
+    assert_eq!(
+        proposals.block_with_validated_transactions(&oversized),
+        None
+    );
+}
+
+/// Only the latest validated proposals are kept.
+#[test]
+fn proposal_transactions_are_bounded() {
+    use std::sync::Arc;
+
+    use zebra_chain::block::Block;
+
+    use super::proposal::{ProposalTransactions, MAX_PROPOSAL_TRANSACTIONS};
+
+    let _init_guard = zebra_test::init();
+
+    let proposal_bytes = proposal_bytes();
+    let proposal: Arc<Block> = proposal_bytes
+        .zcash_deserialize_into()
+        .expect("the test vector is a valid block");
+
+    // Bytes after the block make each proposal's transaction bytes different.
+    let proposal_with_suffix = |suffix: u8| {
+        let mut bytes = proposal_bytes.clone();
+        bytes.push(suffix);
+        bytes
+    };
+
+    let proposals = ProposalTransactions::default();
+    for suffix in 0..=MAX_PROPOSAL_TRANSACTIONS {
+        let suffix = u8::try_from(suffix).expect("the proposal limit is small");
+        proposals.insert(proposal.clone(), &proposal_with_suffix(suffix));
+        // Keeping the same proposal again doesn't use another slot.
+        proposals.insert(proposal.clone(), &proposal_with_suffix(suffix));
+    }
+
+    assert_eq!(
+        proposals.block_with_validated_transactions(&proposal_with_suffix(0)),
+        None
+    );
+    for suffix in 1..=MAX_PROPOSAL_TRANSACTIONS {
+        let suffix = u8::try_from(suffix).expect("the proposal limit is small");
+        assert!(proposals
+            .block_with_validated_transactions(&proposal_with_suffix(suffix))
+            .is_some());
+    }
+
+    // A proposal that is validated again is the latest one again, so the next proposal replaces
+    // another one.
+    proposals.insert(proposal.clone(), &proposal_with_suffix(1));
+    proposals.insert(proposal, &proposal_with_suffix(0));
+
+    assert!(proposals
+        .block_with_validated_transactions(&proposal_with_suffix(1))
+        .is_some());
+    assert_eq!(
+        proposals.block_with_validated_transactions(&proposal_with_suffix(2)),
+        None
+    );
+}
+
+/// TCASH (PLAN P2, PQ-Z1): on every TCASH network, the template coinbase is a TCASH-format
+/// transaction carrying TcashPq's branch ID, and the transaction verifier accepts it at height 1.
+#[tokio::test]
+async fn tcash_coinbase_uses_tcash_branch_id() -> anyhow::Result<()> {
+    use std::{collections::HashMap, sync::Arc};
+
+    use chrono::{DateTime, Utc};
+    use tower::{service_fn, ServiceExt};
+    use zcash_protocol::consensus::BranchId;
+    use zcash_transparent::address::TransparentAddress;
+    use zebra_chain::parameters::ConsensusBranchId;
+    use zebra_consensus::transaction::{BlockRequest, BlockTxVerifier};
+
+    let _init_guard = zebra_test::init();
+
+    let miner_params =
+        MinerParams::from(Address::from(TransparentAddress::PublicKeyHash([0x7e; 20])));
+    let height = Height(1);
+
+    for network in Network::iter_tcash() {
+        let coinbase: Transaction =
+            TransactionTemplate::new_coinbase(&network, height, &miner_params, Amount::zero())?
+                .data
+                .as_ref()
+                .zcash_deserialize_into()?;
+
+        assert!(coinbase.is_coinbase());
+        assert_eq!(
+            coinbase.embedded_branch_id(),
+            Some(ConsensusBranchId::from(BranchId::TcashPq)),
+            "{network}"
+        );
+        assert_eq!(coinbase.network_upgrade(), Some(NetworkUpgrade::TcashPq));
+        assert_eq!(
+            coinbase.tx_version(),
+            zcash_primitives::transaction::TxVersion::TcashV6
+        );
+
+        let unreachable_state =
+            service_fn(|_| async { unreachable!("a coinbase spends no transparent outputs") });
+        BlockTxVerifier::new(&network, unreachable_state)
+            .oneshot(BlockRequest {
+                transaction_hash: coinbase.hash(),
+                transaction: Arc::new(coinbase),
+                known_utxos: Arc::new(HashMap::new()),
+                height,
+                time: DateTime::<Utc>::MAX_UTC,
+            })
+            .await
+            .map_err(|e| anyhow!("{network}: {e}"))?;
+    }
+
+    Ok(())
+}
+
+/// Receivers of the default Zcash Regtest unified miner address, re-encoded below for TCASH.
+/// Receiver bytes are the same on every network; only the encoding differs.
+fn zcash_regtest_ua_receivers() -> ([u8; 43], [u8; 43], [u8; 20]) {
+    use zcash_address::unified::{self, Container, Encoding};
+
+    let encoded = default_miner_address(
+        Network::new_regtest(Default::default()).kind(),
+        &MinerAddressType::Unified,
+    )
+    .expect("Zcash networks have default miner addresses");
+    let (_, _, ua) = unified::Address::decode(encoded).expect("hard-coded address is valid");
+    let (mut orchard, mut sapling, mut p2pkh) = (None, None, None);
+    for item in ua.items() {
+        match item {
+            unified::Receiver::Orchard(bytes) => orchard = Some(bytes),
+            unified::Receiver::Sapling(bytes) => sapling = Some(bytes),
+            unified::Receiver::P2pkh(bytes) => p2pkh = Some(bytes),
+            _ => {}
+        }
+    }
+    (
+        orchard.expect("the default UA has an Orchard receiver"),
+        sapling.expect("the default UA has a Sapling receiver"),
+        p2pkh.unwrap_or([0x7e; 20]),
+    )
+}
+
+/// A TCASH unified address with the given receivers, in typecode order.
+fn tcash_ua(
+    net: zcash_protocol::consensus::NetworkType,
+    p2pkh: Option<[u8; 20]>,
+    sapling: Option<[u8; 43]>,
+    orchard: Option<[u8; 43]>,
+) -> zcash_address::ZcashAddress {
+    use zcash_address::{
+        unified::{self, Encoding},
+        ToAddress,
+    };
+
+    let items = p2pkh
+        .map(unified::Receiver::P2pkh)
+        .into_iter()
+        .chain(sapling.map(unified::Receiver::Sapling))
+        .chain(orchard.map(unified::Receiver::Orchard))
+        .map(unified::Uitem::Data)
+        .collect();
+    let ua = unified::Address::try_from_items(unified::Revision::R0, items)
+        .expect("valid unified address");
+    zcash_address::ZcashAddress::from_unified(net, ua)
+}
+
+/// TCASH (PLAN Z8): a TCASH node only mines to TCASH addresses that a TCASH coinbase can pay,
+/// meaning an Orchard (Ironwood) or transparent receiver, never Sapling. Zcash nodes refuse TCASH
+/// addresses, and their own miner addresses are unchanged.
+#[test]
+fn tcash_miner_address_rules() {
+    use zcash_address::{ToAddress, ZcashAddress};
+    use zcash_protocol::consensus::Parameters as _;
+
+    use crate::config::mining::Config;
+
+    use super::MinerParamsError;
+
+    let _init_guard = zebra_test::init();
+
+    let (orchard, sapling, p2pkh) = zcash_regtest_ua_receivers();
+    let params = |net: &Network, addr: ZcashAddress| {
+        MinerParams::new(
+            net,
+            Config {
+                miner_address: Some(addr),
+                ..Default::default()
+            },
+        )
+    };
+
+    for net in Network::iter_tcash() {
+        let nt = net.network_type();
+
+        // Accepted: transparent, Orchard-only UA, and a UA whose Sapling receiver is skipped.
+        for addr in [
+            ZcashAddress::from_transparent_p2pkh(nt, p2pkh),
+            tcash_ua(nt, None, None, Some(orchard)),
+            tcash_ua(nt, Some(p2pkh), Some(sapling), None),
+            tcash_ua(nt, Some(p2pkh), Some(sapling), Some(orchard)),
+        ] {
+            assert!(params(&net, addr.clone()).is_ok(), "{net}: {addr}");
+        }
+
+        // Refused: no receiver a TCASH coinbase can pay.
+        for addr in [
+            ZcashAddress::from_sapling(nt, sapling),
+            tcash_ua(nt, None, Some(sapling), None),
+        ] {
+            assert!(
+                matches!(
+                    params(&net, addr.clone()),
+                    Err(MinerParamsError::NoTcashCoinbaseReceiver)
+                ),
+                "{net}: {addr}"
+            );
+        }
+
+        // Refused: Zcash addresses, for the wrong chain.
+        for kind in [MinerAddressType::Transparent, MinerAddressType::Unified] {
+            for zcash in Network::iter() {
+                let addr: ZcashAddress = default_miner_address(zcash.kind(), &kind)
+                    .expect("Zcash networks have default miner addresses")
+                    .parse()
+                    .expect("default miner address parses");
+                assert!(
+                    matches!(
+                        params(&net, addr.clone()),
+                        Err(MinerParamsError::InvalidAddr(_))
+                    ),
+                    "{net}: {addr}"
+                );
+            }
+        }
+    }
+
+    // Zcash networks refuse TCASH addresses and still accept their own Sapling addresses.
+    for zcash in Network::iter() {
+        for tcash in Network::iter_tcash() {
+            let addr = ZcashAddress::from_transparent_p2pkh(tcash.network_type(), p2pkh);
+            assert!(
+                matches!(params(&zcash, addr), Err(MinerParamsError::InvalidAddr(_))),
+                "{zcash}"
+            );
+        }
+        let sapling: ZcashAddress = default_miner_address(zcash.kind(), &MinerAddressType::Sapling)
+            .expect("Zcash networks have default miner addresses")
+            .parse()
+            .expect("default miner address parses");
+        assert!(params(&zcash, sapling).is_ok(), "{zcash}");
+    }
+}
+
+/// TCASH (PLAN Z8, P1): a TCASH coinbase pays a unified address's Orchard receiver through the
+/// Ironwood pool, and otherwise its transparent receiver, skipping any Sapling receiver.
+#[test]
+fn tcash_coinbase_never_pays_sapling() {
+    use zcash_protocol::consensus::Parameters as _;
+
+    let _init_guard = zebra_test::init();
+
+    let (orchard, sapling, p2pkh) = zcash_regtest_ua_receivers();
+    let net = Network::new_tcash_regtest();
+    let height = Height(1);
+    let coinbase = |addr: zcash_address::ZcashAddress| -> Transaction {
+        let miner_params = MinerParams::from(
+            Address::try_from_zcash_address(&net, addr).expect("valid TCASH address"),
+        );
+        TransactionTemplate::new_coinbase(&net, height, &miner_params, Amount::zero())
+            .expect("valid coinbase tx")
+            .data
+            .as_ref()
+            .zcash_deserialize_into()
+            .expect("coinbase parses")
+    };
+
+    // Sapling and transparent receivers: pays the transparent one.
+    let tx = coinbase(tcash_ua(
+        net.network_type(),
+        Some(p2pkh),
+        Some(sapling),
+        None,
+    ));
+    assert!(!tx.has_sapling_shielded_data());
+    assert!(!tx.has_ironwood_shielded_data());
+    assert_eq!(tx.outputs().len(), 1);
+
+    // All three receivers: pays Ironwood, never Orchard or Sapling.
+    let tx = coinbase(tcash_ua(
+        net.network_type(),
+        Some(p2pkh),
+        Some(sapling),
+        Some(orchard),
+    ));
+    assert!(tx.has_ironwood_shielded_data());
+    assert!(!tx.has_orchard_shielded_data());
+    assert!(!tx.has_sapling_shielded_data());
+    assert!(tx.outputs().is_empty());
+}
+
+/// TCASH PQ2 (ZIP 2005 quantum recoverability): the Ironwood coinbase that
+/// `getblocktemplate` builds on every TCASH network creates only V3 notes, and passes the
+/// coinbase rule that every shielded output decrypts with the all-zero outgoing viewing key
+/// (which, for Ironwood, accepts only V3 notes).
+#[test]
+fn tcash_coinbase_ironwood_notes_are_quantum_recoverable() {
+    use zcash_protocol::consensus::Parameters as _;
+    use zebra_chain::primitives::zcash_note_encryption::decrypts_successfully;
+
+    let _init_guard = zebra_test::init();
+
+    let (orchard, _, _) = zcash_regtest_ua_receivers();
+    for net in Network::iter_tcash() {
+        for height in [Height(1), Height(5_040_000)] {
+            let addr = tcash_ua(net.network_type(), None, None, Some(orchard));
+            let miner_params = MinerParams::from(
+                Address::try_from_zcash_address(&net, addr).expect("valid TCASH address"),
+            );
+            let tx: Transaction =
+                TransactionTemplate::new_coinbase(&net, height, &miner_params, Amount::zero())
+                    .expect("valid coinbase tx")
+                    .data
+                    .as_ref()
+                    .zcash_deserialize_into()
+                    .expect("coinbase parses");
+
+            let bundle = tx
+                .ironwood_bundle()
+                .expect("a TCASH coinbase to an Orchard receiver pays Ironwood");
+            assert_eq!(
+                bundle.bundle_version(),
+                orchard::bundle::BundleVersion::ironwood_v3()
+            );
+            let recovered = bundle
+                .recover_outputs_with_ovks(&[orchard::keys::OutgoingViewingKey::from([0u8; 32])]);
+            assert_eq!(recovered.len(), bundle.actions().len(), "{net} {height:?}");
+            assert!(!recovered.is_empty());
+            for (_, _, note, _, _) in recovered {
+                assert_eq!(note.version(), orchard::note::NoteVersion::V3);
+            }
+            assert!(decrypts_successfully(&tx, &net, height), "{net} {height:?}");
+        }
+    }
+}
+
+/// TCASH (PQ-Z4; PLAN-PQ3-SPEC §3 rule 2, §10): a TCASH unified miner address with a PQ3 receiver
+/// and no Orchard receiver is accepted, and its coinbase pays the miner reward to the PQ3 receiver
+/// instead of the legacy transparent one, as a TCASH-format coinbase that the block verifier
+/// accepts.
+#[tokio::test]
+async fn tcash_coinbase_pays_a_unified_address_pq3_receiver() -> anyhow::Result<()> {
+    use std::{collections::HashMap, sync::Arc};
+
+    use chrono::{DateTime, Utc};
+    use tower::{service_fn, ServiceExt};
+    use zcash_address::{
+        unified::{self, Encoding},
+        ToAddress,
+    };
+    use zcash_protocol::consensus::Parameters as _;
+    use zcash_transparent::pq;
+    use zebra_consensus::transaction::{BlockRequest, BlockTxVerifier};
+
+    use crate::config::mining::Config;
+
+    let _init_guard = zebra_test::init();
+
+    let (_, sapling, p2pkh) = zcash_regtest_ua_receivers();
+    let key_hash = pq::KeyHash::derive(pq::Alg::SlhDsaSha2_128s, &[0x42; 32]);
+    let mut pq_data = vec![pq::Alg::SlhDsaSha2_128s.to_byte()];
+    pq_data.extend_from_slice(key_hash.as_bytes());
+    let height = Height(1);
+
+    for net in Network::iter_tcash() {
+        let items = vec![
+            unified::Uitem::Data(unified::Receiver::P2pkh(p2pkh)),
+            unified::Uitem::Data(unified::Receiver::Sapling(sapling)),
+            unified::Uitem::Data(unified::Receiver::Unknown {
+                typecode: zcash_address::tcash_pq::RECEIVER_TYPECODE,
+                data: pq_data.clone(),
+            }),
+        ];
+        let ua = unified::Address::try_from_items(unified::Revision::R0, items)?;
+        let addr = zcash_address::ZcashAddress::from_unified(net.network_type(), ua);
+
+        let miner_params = MinerParams::new(
+            &net,
+            Config {
+                miner_address: Some(addr),
+                ..Default::default()
+            },
+        )?;
+
+        let coinbase: Transaction =
+            TransactionTemplate::new_coinbase(&net, height, &miner_params, Amount::zero())?
+                .data
+                .as_ref()
+                .zcash_deserialize_into()?;
+        assert!(coinbase.is_coinbase());
+        let pq_outputs = coinbase.pq_outputs_with_index();
+        assert_eq!(
+            pq_outputs.len(),
+            1,
+            "{net}: the miner reward is a PQ3 output"
+        );
+        let (_, (value, lock)) = pq_outputs[0];
+        assert_eq!(lock.key_hash, key_hash);
+        assert!(value.zatoshis() > 0);
+        assert!(
+            coinbase.outputs().iter().all(|output| output.lock_script
+                != zebra_chain::transparent::Address::from_pub_key_hash(net.kind(), p2pkh)
+                    .script()),
+            "{net}: the legacy receiver is not paid"
+        );
+
+        let unreachable_state =
+            service_fn(|_| async { unreachable!("a coinbase spends no transparent outputs") });
+        BlockTxVerifier::new(&net, unreachable_state)
+            .oneshot(BlockRequest {
+                transaction_hash: coinbase.hash(),
+                transaction: Arc::new(coinbase),
+                known_utxos: Arc::new(HashMap::new()),
+                height,
+                time: DateTime::<Utc>::MAX_UTC,
+            })
+            .await
+            .map_err(|e| anyhow!("{net}: {e}"))?;
+    }
+
+    Ok(())
+}
+
+/// TCASH (PQ-Z4, P1, P39; PLAN-PQ3-SPEC §10): the receiver order of a unified miner address is
+/// Orchard (paid through Ironwood), then PQ3, then legacy transparent. The default unified address
+/// of `tcash-wallet` (WPQ-8) and `tcash-keygen` (P39-3) carries Orchard + PQ3 receivers, and its
+/// coinbase pays Ironwood, not PQ3; only without an Orchard receiver is the PQ3 receiver paid.
+#[test]
+fn tcash_coinbase_receiver_order_is_orchard_then_pq3_then_transparent() {
+    use zcash_address::{
+        unified::{self, Encoding},
+        ToAddress,
+    };
+    use zcash_protocol::consensus::Parameters as _;
+    use zcash_transparent::pq;
+
+    use crate::config::mining::Config;
+
+    let _init_guard = zebra_test::init();
+
+    let (orchard, _, p2pkh) = zcash_regtest_ua_receivers();
+    let key_hash = pq::KeyHash::derive(pq::Alg::SlhDsaSha2_128s, &[0x42; 32]);
+    let mut pq_data = vec![pq::Alg::SlhDsaSha2_128s.to_byte()];
+    pq_data.extend_from_slice(key_hash.as_bytes());
+
+    for net in Network::iter_tcash() {
+        let p2pkh_script =
+            zebra_chain::transparent::Address::from_pub_key_hash(net.kind(), p2pkh).script();
+        let coinbase = |orchard: Option<[u8; 43]>, pq3: bool, p2pkh: Option<[u8; 20]>| {
+            let items = p2pkh
+                .map(unified::Receiver::P2pkh)
+                .into_iter()
+                .chain(orchard.map(unified::Receiver::Orchard))
+                .chain(pq3.then(|| unified::Receiver::Unknown {
+                    typecode: zcash_address::tcash_pq::RECEIVER_TYPECODE,
+                    data: pq_data.clone(),
+                }))
+                .map(unified::Uitem::Data)
+                .collect();
+            let addr = match (orchard, pq3, p2pkh) {
+                // A unified address needs a non-transparent receiver: pay the bare address.
+                (None, false, Some(p2pkh)) => {
+                    zcash_address::ZcashAddress::from_transparent_p2pkh(net.network_type(), p2pkh)
+                }
+                _ => zcash_address::ZcashAddress::from_unified(
+                    net.network_type(),
+                    unified::Address::try_from_items(unified::Revision::R0, items)
+                        .expect("valid unified address"),
+                ),
+            };
+            let miner_params = MinerParams::new(
+                &net,
+                Config {
+                    miner_address: Some(addr),
+                    ..Default::default()
+                },
+            )
+            .expect("valid TCASH miner address");
+            let tx: Transaction =
+                TransactionTemplate::new_coinbase(&net, Height(1), &miner_params, Amount::zero())
+                    .expect("valid coinbase tx")
+                    .data
+                    .as_ref()
+                    .zcash_deserialize_into()
+                    .expect("coinbase parses");
+            tx
+        };
+
+        // Orchard + PQ3 (the wallet's and keygen's default), with or without P2PKH: Ironwood.
+        for p2pkh in [None, Some(p2pkh)] {
+            let tx = coinbase(Some(orchard), true, p2pkh);
+            assert!(tx.has_ironwood_shielded_data(), "{net}: pays Ironwood");
+            assert!(
+                tx.pq_outputs_with_index().is_empty(),
+                "{net}: no PQ3 output"
+            );
+            assert!(
+                tx.outputs().iter().all(|o| o.lock_script != p2pkh_script),
+                "{net}: the legacy receiver is not paid"
+            );
+        }
+
+        // PQ3 + P2PKH, no Orchard: PQ3.
+        let tx = coinbase(None, true, Some(p2pkh));
+        assert!(!tx.has_ironwood_shielded_data(), "{net}");
+        assert_eq!(tx.pq_outputs_with_index().len(), 1, "{net}: pays PQ3");
+        assert!(tx.outputs().iter().all(|o| o.lock_script != p2pkh_script));
+
+        // Orchard + P2PKH (the legacy form): Ironwood.
+        let tx = coinbase(Some(orchard), false, Some(p2pkh));
+        assert!(tx.has_ironwood_shielded_data(), "{net}");
+        assert!(tx.pq_outputs_with_index().is_empty(), "{net}");
+
+        // A transparent address: transparent.
+        let tx = coinbase(None, false, Some(p2pkh));
+        assert!(!tx.has_ironwood_shielded_data(), "{net}");
+        assert!(tx.pq_outputs_with_index().is_empty(), "{net}");
+        assert!(tx.outputs().iter().any(|o| o.lock_script == p2pkh_script));
+    }
+}
+
+/// TCASH (PLAN P26 (2), P18): a bare PQ3 `tcpq…` address is a valid miner address on its own
+/// TCASH network, and the coinbase pays the miner reward to it as a PQ3 output in a TCASH-format
+/// coinbase that the block verifier accepts. A `tcpq` address of another TCASH network, and any
+/// `tcpq` address on a Zcash network, is rejected.
+#[tokio::test]
+async fn tcash_coinbase_pays_a_bare_pq3_miner_address() -> anyhow::Result<()> {
+    use std::{collections::HashMap, sync::Arc};
+
+    use chrono::{DateTime, Utc};
+    use tower::{service_fn, ServiceExt};
+    use zcash_address::ToAddress;
+    use zcash_protocol::consensus::Parameters as _;
+    use zcash_transparent::pq;
+    use zebra_consensus::transaction::{BlockRequest, BlockTxVerifier};
+
+    use crate::config::mining::Config;
+
+    let _init_guard = zebra_test::init();
+
+    let key_hash = pq::KeyHash::derive(pq::Alg::SlhDsaSha2_128s, &[0x43; 32]);
+    let mut data = [0; zcash_address::tcash_pq::DATA_LEN];
+    data[0] = pq::Alg::SlhDsaSha2_128s.to_byte();
+    data[1..].copy_from_slice(key_hash.as_bytes());
+    let pq_address = |net: &Network| {
+        zcash_address::ZcashAddress::from_pq_transparent(net.network_type(), data)
+            .expect("a TCASH network")
+    };
+    let params_for = |net: &Network, addr| {
+        MinerParams::new(
+            net,
+            Config {
+                miner_address: Some(addr),
+                ..Default::default()
+            },
+        )
+    };
+    let height = Height(1);
+
+    for net in Network::iter_tcash() {
+        let miner_params = params_for(&net, pq_address(&net))?;
+        assert_eq!(
+            miner_params.addr(),
+            &Address::PqTransparent {
+                alg: pq::Alg::SlhDsaSha2_128s,
+                key_hash
+            }
+        );
+        assert!(!miner_params.has_shielded_component());
+
+        let coinbase: Transaction =
+            TransactionTemplate::new_coinbase(&net, height, &miner_params, Amount::zero())?
+                .data
+                .as_ref()
+                .zcash_deserialize_into()?;
+        assert!(coinbase.is_coinbase());
+        let pq_outputs = coinbase.pq_outputs_with_index();
+        assert_eq!(
+            pq_outputs.len(),
+            1,
+            "{net}: the miner reward is a PQ3 output"
+        );
+        let (_, (value, lock)) = pq_outputs[0];
+        assert_eq!(lock.alg, pq::Alg::SlhDsaSha2_128s);
+        assert_eq!(lock.key_hash, key_hash);
+        assert!(value.zatoshis() > 0);
+
+        let unreachable_state =
+            service_fn(|_| async { unreachable!("a coinbase spends no transparent outputs") });
+        BlockTxVerifier::new(&net, unreachable_state)
+            .oneshot(BlockRequest {
+                transaction_hash: coinbase.hash(),
+                transaction: Arc::new(coinbase),
+                known_utxos: Arc::new(HashMap::new()),
+                height,
+                time: DateTime::<Utc>::MAX_UTC,
+            })
+            .await
+            .map_err(|e| anyhow!("{net}: {e}"))?;
+
+        // Another TCASH network's PQ3 address is rejected.
+        for other in Network::iter_tcash().filter(|other| other.kind() != net.kind()) {
+            assert!(
+                params_for(&net, pq_address(&other)).is_err(),
+                "{net}: {other}'s tcpq address must be rejected"
+            );
+        }
+    }
+
+    // Zcash networks never accept a PQ3 address.
+    for zcash in [Network::Mainnet, Network::new_default_testnet()] {
+        for tcash in Network::iter_tcash() {
+            assert!(
+                params_for(&zcash, pq_address(&tcash)).is_err(),
+                "{zcash}: {tcash}'s tcpq address must be rejected"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Audit FA-01 (audit/fable-2026-12-03), fixed by PLAN P17: a synced TCASH Mainnet node can build
+/// a block template however old its tip is.
+///
+/// TCASH has no second node implementation and no minimum-difficulty rule, so a refusal based on
+/// tip age (`MAX_TIME_SINCE_CHAIN_TIP`, 125 minutes, kept on Zcash Mainnet) would stop the chain
+/// for good after one block gap longer than the limit. The internal miner uses the same check.
+///
+/// The second half covers a longer stall followed by one "rescue" block: the max block time rule
+/// (enforced from genesis on TCASH) caps that block's time at median-time-past + 90 minutes, so the
+/// new tip is still older than the limit, and mining must still be possible.
+#[test]
+fn audit_tcash_mainnet_can_resume_mining_after_a_stall() {
+    use zebra_chain::{chain_sync_status::MockSyncStatus, chain_tip::mock::MockChainTip};
+
+    let (tip, sender) = MockChainTip::new();
+    let mut sync = MockSyncStatus::default();
+    sender.send_best_tip_height(Height(1_000));
+    // The node is synced: its peers have nothing newer.
+    sync.set_is_close_to_tip(true);
+
+    let network = Network::new_tcash_mainnet();
+    assert!(!network.disable_pow());
+
+    // A block gap of 126 minutes: every miner left, or hash rate fell faster than difficulty.
+    let stall = chrono::Duration::minutes(126);
+    sender.send_best_tip_block_time(chrono::Utc::now() - stall);
+    let after_stall = super::check_synced_to_tip(&network, tip.clone(), sync.clone());
+
+    // A 4 hour stall, then one block found by some other means. Its time is at most
+    // median-time-past + 90 minutes, and the median is before the old tip's time.
+    let long_stall = chrono::Duration::hours(4);
+    let rescue_block_time = chrono::Utc::now() - long_stall + chrono::Duration::seconds(90 * 60);
+    sender.send_best_tip_height(Height(1_001));
+    sender.send_best_tip_block_time(rescue_block_time);
+    let after_rescue_block = super::check_synced_to_tip(&network, tip.clone(), sync.clone());
+
+    assert!(
+        after_stall.is_ok() && after_rescue_block.is_ok(),
+        "TCASH Mainnet can't build a block template after a stall: \
+         after a 126 minute gap: {after_stall:?}; \
+         after a 4 hour gap and one catch-up block: {after_rescue_block:?}"
+    );
+}

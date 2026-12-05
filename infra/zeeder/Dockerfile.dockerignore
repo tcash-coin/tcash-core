@@ -1,0 +1,10 @@
+# Build context for infra/zeeder/Dockerfile: the repository root (BuildKit reads this file because
+# it sits next to the Dockerfile). Send only the seeder and the in-repo crates it builds against.
+*
+!zebra/
+!librustzcash/
+!infra/zeeder/
+**/target/
+**/.git
+infra/zeeder/cache/
+infra/zeeder/.env

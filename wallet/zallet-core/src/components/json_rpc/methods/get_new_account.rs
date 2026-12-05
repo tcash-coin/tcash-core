@@ -1,0 +1,109 @@
+use documented::Documented;
+use jsonrpsee::core::RpcResult;
+use schemars::JsonSchema;
+use serde::Serialize;
+use zcash_client_backend::data_api::{WalletRead, WalletWrite};
+
+use crate::components::{
+    chain::{Chain, ChainView},
+    database::DbConnection,
+    json_rpc::{
+        server::LegacyCode,
+        utils::{
+            ensure_seed_is_backed_up, ensure_wallet_is_unlocked, fetch_account_birthday,
+            parse_seedfp_parameter,
+        },
+    },
+    keystore::{KeyStore, SeedSelectionError},
+    sync::WalletDecryptorHandle,
+};
+
+/// Response to a `z_getnewaccount` RPC request.
+pub(crate) type Response = RpcResult<ResultType>;
+pub(crate) type ResultType = Account;
+
+/// Information about the new account.
+#[derive(Clone, Debug, Serialize, Documented, JsonSchema)]
+pub(crate) struct Account {
+    /// The new account's UUID within this Zallet instance.
+    account_uuid: String,
+
+    /// The new account's ZIP 32 account index.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<u64>,
+}
+
+pub(super) const PARAM_ACCOUNT_NAME_DESC: &str = "A human-readable name for the account.";
+pub(super) const PARAM_SEEDFP_DESC: &str =
+    "ZIP 32 seed fingerprint for the BIP 39 mnemonic phrase from which to derive the account.";
+
+pub(crate) async fn call<C: Chain>(
+    wallet: &mut DbConnection,
+    keystore: &KeyStore,
+    chain: C,
+    decryptor: &WalletDecryptorHandle,
+    account_name: &str,
+    seedfp: Option<&str>,
+) -> Response {
+    ensure_wallet_is_unlocked(keystore).await?;
+
+    let seedfp = seedfp.map(parse_seedfp_parameter).transpose()?;
+
+    let chain_view = chain
+        .snapshot()
+        .await
+        .map_err(|e| LegacyCode::Database.with_message(e.to_string()))?;
+
+    let node_tip = chain_view
+        .tip()
+        .await
+        .map_err(|e| LegacyCode::Database.with_message(e.to_string()))?
+        .height();
+    let chain_height = wallet
+        .chain_height()
+        .map_err(|e| LegacyCode::Database.with_message(e.to_string()))?
+        .ok_or_else(|| {
+            crate::components::json_rpc::utils::wallet_sync_required_for(wallet, Some(node_tip))
+        })?
+        // Tolerate race conditions between this RPC and the sync engine.
+        .min(node_tip);
+
+    let birthday = fetch_account_birthday(&chain_view, chain_height, None).await?;
+
+    let seed_fp = keystore.select_seed(seedfp).await.map_err(|e| match e {
+        SeedSelectionError::Database(e) => LegacyCode::Database.with_message(e.to_string()),
+        SeedSelectionError::NoSeeds => LegacyCode::Wallet
+            .with_static("Wallet does not contain any seeds to generate accounts with"),
+        SeedSelectionError::Ambiguous => LegacyCode::InvalidParameter
+            .with_static("Wallet has more than one seed; seedfp argument must be provided"),
+        SeedSelectionError::Unknown => {
+            LegacyCode::InvalidParameter.with_static("seedfp does not match any seed in the wallet")
+        }
+    })?;
+
+    ensure_seed_is_backed_up(keystore, &seed_fp).await?;
+
+    let seed = keystore
+        .decrypt_seed(&seed_fp)
+        .await
+        .map_err(|e| LegacyCode::Database.with_message(e.to_string()))?;
+
+    let (account_id, _usk) = wallet
+        .create_account(account_name, &seed, &birthday, None)
+        .map_err(|e| LegacyCode::Database.with_message(e.to_string()))?;
+    // TCASH: watch the account's first PQ3 addresses (gap limit) from its birthday.
+    wallet
+        .tcash_pq3_reserve_gap(account_id, &seed)
+        .map_err(|e| LegacyCode::Database.with_message(e.to_string()))?;
+
+    // Reload viewing keys so the new account is scanned without a restart (see z_importkey).
+    if decryptor.reload_keys().await.is_none() {
+        tracing::warn!("sync engine has shut down; new account won't be scanned until restart");
+    }
+
+    Ok(Account {
+        account_uuid: account_id.expose_uuid().to_string(),
+        // TODO: Should we ever set this in Zallet?
+        account: None,
+    })
+}

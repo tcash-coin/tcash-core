@@ -1,0 +1,13 @@
+{
+  "name": "tcash-stats-worker",
+  "private": true,
+  "description": "Serves https://tcash.one/api/testnet/stats.json from R2 (infra/stats/README.md)",
+  "scripts": {
+    "test": "node --test test/",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  },
+  "type": "module"
+}

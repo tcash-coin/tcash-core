@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{NETWORK}} Faucet</title>
+<style>
+  :root { --bg: #fafaf7; --fg: #1d1d1b; --muted: #66665f; --line: #d9d9d2; --accent: #1f6f50; --bad: #a3271f; --card: #ffffff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141413; --fg: #ecece6; --muted: #a2a29a; --line: #34342f; --accent: #5cc29a; --bad: #f08a80; --card: #1d1d1b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 40rem; margin: 0 auto; padding: 3rem 1rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+  p { margin: .5rem 0; }
+  .muted { color: var(--muted); font-size: .95rem; }
+  form { margin: 1.5rem 0; padding: 1.25rem; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  label { display: block; font-weight: 600; margin-bottom: .4rem; }
+  input[type=text] { width: 100%; padding: .65rem .75rem; font: inherit; font-family: ui-monospace, Menlo, monospace; font-size: .9rem;
+    color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  button { margin-top: 1rem; padding: .6rem 1.2rem; font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0; border-radius: 8px; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  .captcha { margin-top: 1rem; }
+  #result { min-height: 1.5rem; overflow-wrap: anywhere; }
+  .bad { color: var(--bad); }
+  .good { color: var(--accent); }
+  code { font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1rem; font-size: .95rem; }
+  dt { color: var(--muted); }
+  dd { margin: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>{{NETWORK}} Faucet</h1>
+  <p>Get <strong>{{AMOUNT}} {{TICKER}}</strong> of test coins. {{TICKER}} on the testnet has no value.</p>
+  <p class="muted">Paste a unified address (<code>{{UA_PREFIX}}…</code>, paid to its Ironwood receiver) , a post-quantum
+    address (<code>tcpq…</code>) or a transparent address (<code>Tm…</code>, <code>T2…</code>). Zcash addresses and other
+    networks' addresses are not accepted. One payout per address and per network every {{WINDOW_HOURS}} hours.</p>
+
+  <form id="form" autocomplete="off">
+    <label for="address">Your {{NETWORK}} address</label>
+    <input id="address" name="address" type="text" spellcheck="false" required placeholder="{{UA_PREFIX}}… or Tm…">
+    <div class="captcha">{{CAPTCHA_WIDGET}}</div>
+    <button id="submit" type="submit">Send me {{AMOUNT}} {{TICKER}}</button>
+  </form>
+  <p id="result" role="status" aria-live="polite"></p>
+
+  <dl id="status"></dl>
+</main>
+{{CAPTCHA_SCRIPT}}
+<script>
+(function () {
+  "use strict";
+  var captchaField = "{{CAPTCHA_FIELD}}";
+  var form = document.getElementById("form");
+  var result = document.getElementById("result");
+  var button = document.getElementById("submit");
+
+  function show(text, cls) { result.textContent = text; result.className = cls || ""; }
+  function trim(amount) { return amount.replace(/\.?0+$/, ""); }
+
+  function loadStatus() {
+    fetch("/api/status").then(function (r) { return r.json(); }).then(function (s) {
+      var dl = document.getElementById("status");
+      dl.textContent = "";
+      var rows = [["Faucet balance", s.balance === null ? "unknown" : trim(s.balance) + " " + s.ticker],
+                  ["Paid in the last " + s.window_hours + " h", trim(s.paid_in_window) + " of " + trim(s.window_cap) + " " + s.ticker],
+                  ["Waiting to be sent", String(s.queued)]];
+      rows.forEach(function (row) {
+        var dt = document.createElement("dt"); dt.textContent = row[0];
+        var dd = document.createElement("dd"); dd.textContent = row[1];
+        dl.appendChild(dt); dl.appendChild(dd);
+      });
+    }).catch(function () {});
+  }
+
+  function follow(token, tries) {
+    fetch("/api/request/" + encodeURIComponent(token)).then(function (r) { return r.json(); }).then(function (q) {
+      if (q.status === "sent" || q.status === "confirmed") {
+        show("Sent " + trim(q.amount) + " " + q.ticker + (q.status === "confirmed" ? " (confirmed)" : " (waiting for confirmation)") +
+             ". Transaction " + q.txid, "good");
+        if (q.status === "sent" && tries < 120) setTimeout(function () { follow(token, tries + 1); }, 15000);
+      } else if (q.status === "failed") {
+        show(q.message, "bad");
+      } else {
+        show("Queued: your payout is being prepared…");
+        if (tries < 240) setTimeout(function () { follow(token, tries + 1); }, 5000);
+      }
+      loadStatus();
+    }).catch(function () { setTimeout(function () { follow(token, tries + 1); }, 10000); });
+  }
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var body = { address: document.getElementById("address").value.trim() };
+    if (captchaField) {
+      var el = form.querySelector("[name='" + captchaField + "']");
+      body.captcha = el ? el.value : "";
+    }
+    button.disabled = true;
+    show("Sending request…");
+    fetch("/api/request", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json(); })
+      .then(function (q) {
+        if (q.token) { follow(q.token, 0); } else { show(q.message || "Request refused.", "bad"); }
+      })
+      .catch(function () { show("The faucet could not be reached. Please try again.", "bad"); })
+      .then(function () {
+        button.disabled = false;
+        if (window.hcaptcha) { try { window.hcaptcha.reset(); } catch (e) {} }
+        if (window.turnstile) { try { window.turnstile.reset(); } catch (e) {} }
+      });
+  });
+  loadStatus();
+})();
+</script>
+</body>
+</html>
