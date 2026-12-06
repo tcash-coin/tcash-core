@@ -4,7 +4,9 @@
 > the equihash crate TCASH's Zebra uses. Build, verification and use: `docs/tcash/mining.md` at the
 > repository root. `cuda_djezo` is GPL-3.0; the rest is MIT (PINS.md). Builds with **Boost 1.83 to
 > 1.92** (ported from the `io_service` API removed in Boost 1.87; CHANGES TB8). `cmake --build` now
-> also builds `stratum_non_clean_jobs`, so `ctest` runs all five tests.
+> also builds `stratum_non_clean_jobs` and `stratum_reconnect`, so `ctest` runs all six tests.
+> The stratum client reconnects with backoff (3 s doubling to 60 s) when the pool drops it or
+> refuses the worker, instead of exiting (CHANGES POOL-12).
 >
 > **Release checklist:** publish this miner's source in a public repository (at the exact commit
 > binaries are built from) **before** any GPU binary goes to testers, because a `USE_CUDA_DJEZO`
@@ -81,8 +83,8 @@ From the repository root, with the build dependencies installed:
 cmake -S . -B build-stratum -DBUILD_TESTING=ON \
   -DUSE_CPU_TROMP=OFF -DUSE_CPU_XENONCAT=OFF \
   -DUSE_CUDA_TROMP=OFF -DUSE_CUDA_DJEZO=OFF
-cmake --build build-stratum --target stratum_non_clean_jobs --parallel 2
-ctest --test-dir build-stratum -R '^stratum_non_clean_jobs$' --output-on-failure
+cmake --build build-stratum --target stratum_non_clean_jobs stratum_reconnect --parallel 2
+ctest --test-dir build-stratum -R '^stratum_' --output-on-failure
 ```
 
 # Run instructions:

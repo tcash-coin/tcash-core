@@ -166,6 +166,7 @@ migration_modules!(
     tcash_pq3_pending_spends,
     tcash_pq3_shared_unified_receivers,
     tcash_pq3_unified_addresses,
+    tcash_requested_addresses,
     transparent_gap_limit_handling,
     transparent_spend_locator_map,
     tree_retained_checkpoints,
@@ -450,6 +451,9 @@ pub(super) fn all_migrations<
         Box::new(tcash_pq3_unified_addresses::Migration),
         Box::new(tcash_pq3_pending_spends::Migration),
         Box::new(tcash_pq3_shared_unified_receivers::Migration),
+        Box::new(tcash_requested_addresses::Migration {
+            params: params.clone(),
+        }),
     ]
 }
 

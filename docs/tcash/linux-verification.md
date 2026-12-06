@@ -101,7 +101,7 @@ tools/check-librustzcash-from-repo.sh 2>&1 | tee "$L/1-check-deps.log"
 | 4 | `0 failed` in the nextest `Summary` line. On macOS, 37 runs (35 tests) fail for macOS-only reasons; Linux is expected to pass them all |
 | 5 | Failures only among the names in `baseline/zebrad-without-zcash-networks-expected-failures.txt`. These tests start zebrad on a Zcash network, which a release build refuses by design. On Linux, fewer of them should fail, because the macOS-only entries pass |
 | 6 | All tests pass |
-| 7 | `tcash_testnet_internal_miner_mines_without_peers` passes |
+| 7 | `tcash_testnet_internal_miner_mines_without_peers`, `tcash_testnet_internal_miner_pays_ironwood` and `tcash_testnet_internal_miner_waits_for_peers` pass |
 
 ## 5. Report the results
 

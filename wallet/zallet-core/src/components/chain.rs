@@ -1003,7 +1003,7 @@ pub enum SpendStatus {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{MockChain, MockNode};
+pub(crate) use tests::{MockBlocks, MockChain, MockNode};
 
 #[cfg(test)]
 mod tests {
@@ -1051,6 +1051,107 @@ mod tests {
         tip: ChainBlock,
         /// The node whose transaction statuses the view reports, if any.
         node: Option<Arc<MockNode>>,
+        /// The blocks the view serves, if any ([`MockChain::with_blocks`]).
+        blocks: Option<Arc<MockBlocks>>,
+    }
+
+    /// A chain of blocks, each holding only its coinbase transaction (no shielded or PQ3 data,
+    /// so every note commitment tree stays empty), that a [`MockChain`] serves so that the
+    /// wallet can scan them (TCASH WR4).
+    pub(crate) struct MockBlocks {
+        params: super::Network,
+        /// The hash and the serialized block at each height (for genesis, only its header:
+        /// `Block::read` does not parse a genesis block, and the wallet never scans one).
+        blocks: Vec<(BlockHash, Vec<u8>)>,
+    }
+
+    impl MockBlocks {
+        /// The blocks from genesis to `tip`, on `params`'s network (a TCASH one: the coinbase
+        /// transactions are TCASH v6 transactions).
+        pub(crate) fn new(params: super::Network, tip: u32) -> Self {
+            use zcash_primitives::{
+                block::BlockHeaderData,
+                transaction::{Authorized, TransactionData},
+            };
+            let mut blocks = Vec::new();
+            let mut prev_block = BlockHash([0; 32]);
+            for height in 0..=tip {
+                let header = BlockHeaderData {
+                    version: 4,
+                    prev_block,
+                    merkle_root: [0; 32],
+                    final_sapling_root: [0; 32],
+                    time: height,
+                    bits: 0,
+                    nonce: [0; 32],
+                    solution: vec![],
+                }
+                .freeze()
+                .expect("a valid header");
+                let hash = header.hash();
+                let mut bytes = vec![];
+                header.write(&mut bytes).expect("writes to a vector");
+                if height > 0 {
+                    let height = BlockHeight::from_u32(height);
+                    let coinbase = transparent::builder::TransparentBuilder::empty()
+                        .build_coinbase(height, None)
+                        .expect("a valid coinbase input")
+                        .map_authorization(transparent::builder::Coinbase);
+                    let tx = TransactionData::<Authorized>::from_parts_tcash_v6(
+                        BranchId::for_height(&params, height),
+                        0,
+                        height,
+                        Some(coinbase),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .freeze()
+                    .expect("a valid transaction");
+                    // One transaction (a CompactSize below 0xfd is a single byte).
+                    bytes.push(1);
+                    tx.write(&mut bytes).expect("writes to a vector");
+                }
+                blocks.push((hash, bytes));
+                prev_block = hash;
+            }
+            Self { params, blocks }
+        }
+
+        /// The block hash at `height`, if the chain has a block there.
+        pub(crate) fn hash(&self, height: BlockHeight) -> Option<BlockHash> {
+            self.blocks.get(u32::from(height) as usize).map(|b| b.0)
+        }
+
+        fn header(&self, height: BlockHeight) -> Option<BlockHeader> {
+            self.blocks
+                .get(u32::from(height) as usize)
+                .map(|b| BlockHeader::read(&b.1[..]).expect("a valid header"))
+        }
+
+        fn block(&self, height: BlockHeight) -> Option<Block> {
+            self.blocks
+                .get(u32::from(height) as usize)
+                .filter(|_| u32::from(height) > 0)
+                .map(|b| Block::read(&b.1[..], &self.params).expect("a valid block"))
+        }
+
+        /// The blocks over `range`, up to `tip`.
+        fn stream(
+            &self,
+            range: Range<BlockHeight>,
+            tip: BlockHeight,
+        ) -> BoxStream<'_, Result<Block, ChainError>> {
+            let (start, end) = (u32::from(range.start), u32::from(range.end.min(tip + 1)));
+            stream::iter(
+                (start..end.max(start))
+                    .filter_map(|h| self.block(BlockHeight::from_u32(h)))
+                    .map(Ok)
+                    .collect::<Vec<_>>(),
+            )
+            .boxed()
+        }
     }
 
     impl ChainView for MockChainView {
@@ -1062,6 +1163,19 @@ mod tests {
             &self,
             locator: &BlockLocator,
         ) -> Result<Option<ChainBlock>, ChainError> {
+            // With blocks, the fork point is the locator's most recent block on the chain.
+            if let Some(blocks) = &self.blocks {
+                return Ok(locator.hashes().iter().find_map(|hash| {
+                    (0..=u32::from(self.tip.height))
+                        .rev()
+                        .map(BlockHeight::from_u32)
+                        .find(|h| blocks.hash(*h) == Some(*hash))
+                        .map(|height| ChainBlock {
+                            height,
+                            hash: *hash,
+                        })
+                }));
+            }
             // The mock knows only its own tip, so the fork point is locatable only when
             // the caller's locator includes that block; otherwise it cannot be located.
             Ok(locator
@@ -1072,26 +1186,43 @@ mod tests {
 
         async fn tree_state_as_of(
             &self,
-            _height: BlockHeight,
+            height: BlockHeight,
         ) -> Result<Option<ChainState>, ChainError> {
-            Ok(None)
+            // Every tree is empty: the blocks hold no shielded outputs.
+            Ok(self
+                .blocks
+                .as_ref()
+                .filter(|_| height <= self.tip.height)
+                .and_then(|blocks| blocks.hash(height))
+                .map(|hash| ChainState::empty(height, hash)))
         }
 
         async fn get_block_header(
             &self,
-            _height: BlockHeight,
+            height: BlockHeight,
         ) -> Result<Option<BlockHeader>, ChainError> {
-            Ok(None)
+            Ok(self
+                .blocks
+                .as_ref()
+                .filter(|_| height <= self.tip.height)
+                .and_then(|blocks| blocks.header(height)))
         }
 
-        async fn get_block(&self, _height: BlockHeight) -> Result<Option<Block>, ChainError> {
-            Ok(None)
+        async fn get_block(&self, height: BlockHeight) -> Result<Option<Block>, ChainError> {
+            Ok(self
+                .blocks
+                .as_ref()
+                .filter(|_| height <= self.tip.height)
+                .and_then(|blocks| blocks.block(height)))
         }
 
         fn stream_blocks_to_tip(
             &self,
-            _start: BlockHeight,
+            start: BlockHeight,
         ) -> BoxStream<'_, Result<Block, ChainError>> {
+            if let Some(blocks) = &self.blocks {
+                return blocks.stream(start..self.tip.height + 1, self.tip.height);
+            }
             if self
                 .node
                 .as_ref()
@@ -1110,9 +1241,12 @@ mod tests {
 
         fn stream_blocks(
             &self,
-            _range: &Range<BlockHeight>,
+            range: &Range<BlockHeight>,
         ) -> BoxStream<'_, Result<Block, ChainError>> {
-            stream::empty().boxed()
+            match &self.blocks {
+                Some(blocks) => blocks.stream(range.clone(), self.tip.height),
+                None => stream::empty().boxed(),
+            }
         }
 
         async fn get_mempool_stream(
@@ -1177,7 +1311,11 @@ mod tests {
             height: BlockHeight::from_u32(42),
             hash: BlockHash([7u8; 32]),
         };
-        let view = MockChainView { tip, node: None };
+        let view = MockChainView {
+            tip,
+            node: None,
+            blocks: None,
+        };
         assert_eq!(view.tip().await.unwrap(), tip);
         // The fork point resolves when the locator includes the view's own tip, and
         // not for a locator that excludes it.
@@ -1838,6 +1976,8 @@ mod tests {
         live_blocks: Vec<ChainBlock>,
         /// The node's live tip height; the highest of `live_blocks` by default.
         live_tip: Option<BlockHeight>,
+        /// The blocks the node serves, if any; none by default.
+        blocks: Option<Arc<MockBlocks>>,
     }
 
     /// The genesis block hash a [`MockChain`] wallet expects.
@@ -1890,6 +2030,7 @@ mod tests {
                 genesis: MOCK_GENESIS,
                 live_blocks: Vec::new(),
                 live_tip: None,
+                blocks: None,
             }
         }
 
@@ -1914,6 +2055,12 @@ mod tests {
         /// This mock, with `node` accepting transactions and serving its mempool.
         pub(crate) fn with_node(mut self, node: Arc<MockNode>) -> Self {
             self.node = Some(node);
+            self
+        }
+
+        /// This mock, serving `blocks` up to its tip (TCASH WR4).
+        pub(crate) fn with_blocks(mut self, blocks: Arc<MockBlocks>) -> Self {
+            self.blocks = Some(blocks);
             self
         }
 
@@ -2014,12 +2161,18 @@ mod tests {
                 .node
                 .as_ref()
                 .and_then(|node| node.tips.lock().unwrap().pop_front());
+            let height = next.map_or(self.tip, BlockHeight::from_u32);
             Ok(MockChainView {
                 tip: ChainBlock {
-                    height: next.map_or(self.tip, BlockHeight::from_u32),
-                    hash: BlockHash([0u8; 32]),
+                    height,
+                    hash: self
+                        .blocks
+                        .as_ref()
+                        .and_then(|blocks| blocks.hash(height))
+                        .unwrap_or(BlockHash([0u8; 32])),
                 },
                 node: self.node.clone(),
+                blocks: self.blocks.clone(),
             })
         }
     }

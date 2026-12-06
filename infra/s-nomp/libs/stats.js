@@ -356,8 +356,8 @@ module.exports = function(logger, portalConfig, poolConfigs){
                 return;
             }
 
-            _this.stats.balances = balances;
-            _this.stats.address = address;
+            // TCASH (CHANGES POOL-7, audit FC-22): per-request data is returned, not stored on
+            // the shared stats object that every page is rendered from.
 
             cback({totalHeld:coinsRound(totalHeld), totalPaid:coinsRound(totalPaid), totalImmature:satoshisToCoins(totalImmature), balances});
         });

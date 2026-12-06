@@ -1,5 +1,5 @@
 <!--
-Release notes template (release/RELEASING.md, step 11). Copy everything below this comment, replace
+Release notes template (release/RELEASING.md, checklist step 12). Copy everything below this comment, replace
 every <placeholder>, and delete the sections that don't apply. Write for someone who has never
 run a node.
 -->
@@ -32,14 +32,17 @@ has not launched.>
 | `tcash-<version>-macos-aarch64.tar.gz` | macOS 11 or newer on Apple Silicon (M1 and newer). Unsigned: see "Verify your download". No pool miner (`tcash-nheqminer` is Linux only) | `<sha256>` |
 | `tcash-nheqminer-cuda-<version>-linux-x86_64.tar.gz` | Optional NVIDIA GPU pool miner (GTX 9xx and newer, compute capability 5.0+; driver with CUDA 12.0 or newer and the CUDA runtime 12.6+ installed, not included). **GPL-3.0**; source: <public repository URL> at commit `<full commit hash>`, `infra/nheqminer`. `tcash install --gpu` installs it | `<sha256>` |
 | `install.sh` | The one-line installer (`curl -fsSL https://tcash.one/install.sh \| sh`; the website serves this file) | `<sha256>` |
+| `IMAGE-DIGESTS` | The Docker image's digests (multi-arch index, `linux/amd64`, `linux/arm64`), covered by the signature | `<sha256>` |
 | `SHA256SUMS` | The checksums above, as a file | |
 | `SHA256SUMS.minisig` | The signature of `SHA256SUMS` ([minisign](https://jedisct1.github.io/minisign/)) | |
 
 Windows: no native download yet; use WSL 2 (the Linux archive inside it) or Docker.
 Docker (Windows, macOS, Linux; x86-64 and arm64):
-`ghcr.io/tcash-coin/tcash-node:<version>`, digest `<sha256:...>`. Run it by that digest
-(`ghcr.io/tcash-coin/tcash-node@<sha256:...>`) to get exactly this image; `:testnet` is a moving tag
-for the newest release. <If the image is signed (RELEASING.md, "Signing"): how to verify it.>
+`ghcr.io/tcash-coin/tcash-node:<version>`, multi-arch index digest `<sha256:...>` (from
+`IMAGE-DIGESTS`; `linux/amd64` `<sha256:...>`, `linux/arm64` `<sha256:...>`). Run it by that
+digest (`docker pull ghcr.io/tcash-coin/tcash-node@<sha256:...>`) to get exactly this image:
+`IMAGE-DIGESTS` is listed in the signed `SHA256SUMS`, so step 2 of "Verify your download" checks
+it (the image itself is not cosign-signed). `:testnet` is a moving tag for the newest release.
 
 The tarball contains `tcash` (one command that installs, runs and mines: node, wallet and
 miner), `zebrad` (the node, with the built-in CPU miner), `tcash-wallet`, `tcash-keygen` (offline
@@ -76,6 +79,8 @@ shasum -a 256 -c --ignore-missing SHA256SUMS             # macOS
 
 It must print `tcash-<version>-linux-x86_64.tar.gz: OK` (on macOS
 `tcash-<version>-macos-aarch64.tar.gz: OK`) (and the same for the GPU package if you downloaded it; `--ignore-missing` skips files you did not download).
+For the Docker image, download `IMAGE-DIGESTS` too: it must print `IMAGE-DIGESTS: OK`, and you
+pull the image by the multi-arch index digest it names.
 
 **3. macOS only: let macOS run the unsigned programs.** The macOS binaries are not signed by an
 Apple developer ID, so macOS refuses to run them while they carry the quarantine mark a browser

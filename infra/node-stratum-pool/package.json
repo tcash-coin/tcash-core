@@ -21,7 +21,7 @@
     "contributors": ["egyptianbman", "TheSeven", "vekexasia"],
     "main": "lib/index.js",
     "scripts": {
-        "test": "node test/blockTemplate.js && node test/daemon.js && node test/jobManager.js && node test/pool.js && node test/tcash.js"
+        "test": "node test/blockTemplate.js && node test/daemon.js && node test/jobManager.js && node test/pool.js && node test/tcash.js && node test/stratum.js && node test/daemon-tcash.js && node test/shares-tcash.js && node test/pool-tcash.js"
     },
     "repository": {
         "type": "git",

@@ -24,7 +24,8 @@
 # TCASH_NO_MODIFY_PATH=1 leave the profiles alone; TCASH_HOME is respected; a tampered archive is
 # refused (hash mismatch) and nothing is installed; with minisign: a valid signature is reported
 # and a release not signed by the expected key is refused; --version picks the release and
-# refuses another; the test settings are refused without TCASH_INSTALL_TEST=1; the installer's
+# refuses another; the test settings are refused without TCASH_INSTALL_TEST=1; a release tcash
+# ignores the test key in the environment (INST13) and in config.toml (audit T6); the installer's
 # release key is the one built into tcash. Needs minisign (to sign the fake release; brew or apt
 # install minisign) and shellcheck (optional: the installer is checked when it is installed).
 set -euo pipefail
@@ -291,6 +292,14 @@ has "SHA256SUMS is not signed by a trusted TCASH release key"
 has "tcash install failed"
 [ ! -e "$H/.tcash/bin/zebrad" ] || fail "a release tcash installed a test-signed release"
 if grep -qF "test release key" <<<"$OUT"; then fail "a release tcash read the test key: $OUT"; fi
+
+step "a release tcash ignores a key added to config.toml: verification fails (audit T6)"
+ROOT_SAVE=$ROOT ROOT=$WORK/rel-release
+home n
+run 1 --
+ROOT=$ROOT_SAVE
+has "SHA256SUMS is not signed by a trusted TCASH release key"
+[ ! -e "$H/.tcash/bin/zebrad" ] || fail "a release tcash trusted a key from config.toml"
 
 step "with minisign, a release not signed by the expected key is refused"
 home g

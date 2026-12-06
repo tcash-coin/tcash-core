@@ -344,7 +344,16 @@ async fn tcash_genesis_blocks_commit_and_create_no_value() -> Result<(), Report>
         let (state, mut read_state, _, _) = zs::init_test_services(&network).await;
         let (router, _, _, max_checkpoint_height) =
             crate::router::init_test(Config::default(), &network, state).await;
-        assert_eq!(max_checkpoint_height, Height(0), "{network}");
+        // TCASH Testnet checkpoint-syncs through its shipped list (audit T5); Regtest's list is
+        // genesis only.
+        let expected_max_checkpoint_height = match kind {
+            TcashKind::Testnet => network.checkpoint_list().max_height(),
+            TcashKind::Regtest | TcashKind::Mainnet => Height(0),
+        };
+        assert_eq!(
+            max_checkpoint_height, expected_max_checkpoint_height,
+            "{network}"
+        );
 
         let router = TimeoutLayer::new(Duration::from_secs(VERIFY_TIMEOUT_SECONDS)).layer(router);
         let hash = router
@@ -424,6 +433,35 @@ async fn tcash_genesis_blocks_commit_and_create_no_value() -> Result<(), Report>
     }
 
     Ok(())
+}
+
+/// Audit T5: with `checkpoint_sync` (the default), TCASH Testnet routes every block up to its last
+/// shipped checkpoint to the checkpoint verifier, as upstream does for Zcash Mainnet and Testnet.
+/// Without it, only the mandatory checkpoint (genesis on TCASH) is used. TCASH Mainnet and Regtest
+/// are genesis only either way.
+#[test]
+fn tcash_max_checkpoint_heights() {
+    use zebra_chain::parameters::tcash::TcashKind;
+
+    let _init_guard = zebra_test::init();
+
+    for kind in [TcashKind::Mainnet, TcashKind::Testnet, TcashKind::Regtest] {
+        let network = Network::new_tcash(kind);
+        let shipped = match kind {
+            // Pinned in zebra-chain's `tcash_testnet_checkpoints_are_the_shipped_list`.
+            TcashKind::Testnet => network.checkpoint_list().max_height(),
+            TcashKind::Mainnet | TcashKind::Regtest => Height(0),
+        };
+        for (checkpoint_sync, expected) in [(true, shipped), (false, Height(0))] {
+            let (list, max_checkpoint_height) =
+                init_checkpoint_list(Config { checkpoint_sync }, &network);
+            assert_eq!(list, network.checkpoint_list(), "{network}");
+            assert_eq!(
+                max_checkpoint_height, expected,
+                "{network} checkpoint_sync = {checkpoint_sync}"
+            );
+        }
+    }
 }
 
 /// A genesis block is only accepted on its own network.

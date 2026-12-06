@@ -381,6 +381,92 @@ fn pq_transparent_addresses_are_tcash_only_and_well_formed() {
     ));
 }
 
+/// The Bech32m string for `hrp` over 5-bit `groups`, which need not be a canonical byte
+/// encoding.
+fn bech32m_groups(hrp: &str, groups: &[bech32::Fe32]) -> String {
+    bech32::primitives::encode::Encoder::<_, bech32::Bech32m>::new(
+        groups.iter().copied(),
+        &bech32::Hrp::parse_unchecked(hrp),
+    )
+    .chars()
+    .collect()
+}
+
+/// TCASH audit CR-03: a PQ3 address is accepted only in its canonical form, the exact Bech32m
+/// encoding of its data (PLAN-PQ3-SPEC §8), so each receiver has one string. Refused as
+/// malformed (`InvalidEncoding`): non-zero padding bits, a surplus 5-bit group (both still
+/// checksum-valid and decoding to the same bytes), and the uppercase form. Mixed case is not
+/// Bech32m at all.
+#[test]
+fn pq_transparent_addresses_are_canonical() {
+    for (hrp, net) in [
+        ("tcpq", NetworkType::TcashMain),
+        ("tcpqtest", NetworkType::TcashTest),
+        ("tcpqregtest", NetworkType::TcashRegtest),
+    ] {
+        let canonical = bech32m(hrp, &pq_data());
+        assert_eq!(
+            ZcashAddress::try_from_encoded(&canonical),
+            Ok(ZcashAddress::from_pq_transparent(net, pq_data()).unwrap())
+        );
+        let groups =
+            bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32m>(&canonical)
+                .unwrap()
+                .fe32_iter::<core::iter::Empty<u8>>()
+                .collect::<Vec<_>>();
+        // 33 bytes are 264 bits: 53 groups, the last with 1 padding bit.
+        assert_eq!(groups.len(), 53);
+        let mut padded = groups.clone();
+        let last = padded.len() - 1;
+        padded[last] = bech32::Fe32::try_from(padded[last].to_u8() | 1).unwrap();
+        let mut surplus = groups.clone();
+        surplus.push(bech32::Fe32::Q);
+        let mut surplus_nonzero = groups.clone();
+        surplus_nonzero.push(bech32::Fe32::P);
+        for other in [
+            bech32m_groups(hrp, &padded),
+            bech32m_groups(hrp, &surplus),
+            bech32m_groups(hrp, &surplus_nonzero),
+            canonical.to_uppercase(),
+        ] {
+            assert_ne!(other, canonical);
+            // Checksum-valid and the same bytes to a lenient decoder: the gap being closed.
+            let lenient =
+                bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32m>(&other)
+                    .unwrap();
+            assert_eq!(lenient.byte_iter().collect::<Vec<_>>(), pq_data());
+            assert_eq!(
+                ZcashAddress::try_from_encoded(&other),
+                Err(crate::ParseError::InvalidEncoding),
+                "{other}"
+            );
+        }
+        // Mixed case is not Bech32m (BIP 173/350).
+        let mut mixed = canonical.clone();
+        mixed.replace_range(0..1, "T");
+        assert!(ZcashAddress::try_from_encoded(&mixed).is_err(), "{mixed}");
+    }
+    // Fixed vector (Mainnet, alg 0x01, key hash 0x42 * 32): canonical, then its two
+    // non-canonical twins (the padding bit set; a surplus group `p`).
+    assert_eq!(
+        ZcashAddress::try_from_encoded(
+            "tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyy8d4t0l"
+        )
+        .map(|a| a.kind),
+        Ok(AddressKind::PqTransparent(pq_data()))
+    );
+    for other in [
+        "tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpy96mp7jd",
+        "tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyyplt2gz0",
+    ] {
+        assert_eq!(
+            ZcashAddress::try_from_encoded(other),
+            Err(crate::ParseError::InvalidEncoding),
+            "{other}"
+        );
+    }
+}
+
 fn pq_receiver(data: [u8; tcash_pq::DATA_LEN]) -> unified::Uitem<Receiver> {
     unified::Uitem::Data(Receiver::Unknown {
         typecode: tcash_pq::RECEIVER_TYPECODE,

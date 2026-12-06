@@ -341,9 +341,11 @@ pub(crate) fn ensure_address<
             .decrypt_diversifier(&to)
             .expect("address corresponds to account");
 
-        let ua = account
-            .uivk()
-            .address(diversifier_index, UnifiedAddressRequest::ALLOW_ALL)?;
+        // TCASH (WR5-1): restricted to the receivers this chain uses, as every other place that
+        // derives an address to store (L8); on Zcash networks the request is unchanged.
+        let request =
+            super::chain_address_request(params, &uivk, UnifiedAddressRequest::ALLOW_ALL)?;
+        let ua = uivk.address(diversifier_index, request)?;
 
         upsert_address(
             conn,

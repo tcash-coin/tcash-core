@@ -73,6 +73,13 @@ Then, in one commit on the release branch (the embedding commit), replace the ol
 4. `zebra-chain/src/block/genesis/tcash/tests.rs`: the expected Testnet hash.
 5. This file: the Testnet row of the table above, and mark this section done.
 6. `docs/tcash/operators.md` (§1, the genesis hash) and a CHANGES.md row with the inputs, nonce and hash.
+7. **Checkpoints (audit T5):** reset `zebra-chain/src/parameters/checkpoint/tcash-test-checkpoints.txt` to the
+   single line `0 <new genesis hash>`, and set `TCASH_TESTNET_LAST_CHECKPOINT` in
+   `zebra-chain/src/parameters/network/tests/tcash.rs` to `(0, "<new genesis hash>")` (and `TCASH_TESTNET_CHECKPOINTS_GENERATED_AT_TIP` to `1_000`, so
+   the test's "at least 1,000 below the tip" check still holds). The old list's hashes are the old
+   chain's: a node built with them would never accept the new chain's blocks, and its miners could not mine it
+   (blocks at or below the last checkpoint go to the checkpoint verifier). Regenerate the list from the new
+   chain at the next release (`release/RELEASING.md`, checklist step 1).
 
 Check before building the release: `cargo nextest run -p zebra-chain genesis` and, with `internal-miner`,
 `cargo nextest run -p zebra-chain --features internal-miner genesis` (the builder regenerates the new Testnet block

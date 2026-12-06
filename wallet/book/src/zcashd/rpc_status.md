@@ -93,6 +93,8 @@ Zallet also provides methods that `zcashd`'s wallet did not have:
   `createrawtransaction`/`fundrawtransaction`/`signrawtransaction` flow.
 - `z_getaccount` — details for a single account.
 - `z_getbalances` — balances for all accounts.
+- `tcash_getaddressatindex` — what the wallet holds at one diversifier index of
+  an account (read only).
 - `z_getnewpq3address` — a new TCASH post-quantum transparent (`tcpq…`)
   address for an account (TCASH networks only).
 - `z_importaddress` — import a transparent P2PKH public key or P2SH redeem

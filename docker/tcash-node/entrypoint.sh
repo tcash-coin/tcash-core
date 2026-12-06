@@ -3,10 +3,17 @@
 #
 #   MINER_ADDRESS    a TCASH Testnet address. When set, the built-in CPU miner is on.
 #   TCASH_PEERS      comma-separated host:port list. Default: the Testnet DNS seeder,
-#                    testnet.seeder.tcash.one:18533. Empty: no peers (a miner then mines alone).
+#                    testnet.seeder.tcash.one:18533. Empty: no peers (a miner then waits for peers and never mines).
 #   EXTERNAL_ADDR    public <ip>:<port> to advertise, for a node whose P2P port is reachable from
 #                    the internet. Default: advertise nothing (right for a node behind NAT).
 #   COINBASE_TAG     optional short text for mined blocks' coinbase (letters, digits, " ._/-").
+#   SOLO_BOOTSTRAP   1: the miner mines even with no peers (PLAN P61 (2), CHANGES T10a). Only for the
+#                    project's bootstrap miners and isolated test networks: a node that mines alone
+#                    shows coins that don't exist on the real Testnet. Needs MINER_ADDRESS. Default:
+#                    off (a miner waits for peers).
+#   CHECKPOINT_SYNC  0: don't use the built-in Testnet checkpoints (CHANGES T5-CKPT): every block is
+#                    fully verified, and the node can follow or mine a chain other than the public
+#                    Testnet (an isolated test network). Default: 1.
 #   RPC_LISTEN_ADDR  default 127.0.0.1:18532 (inside the container only; cookie auth stays on).
 #   HEALTH_MIN_PEERS peers needed for the container to report healthy. Default 1.
 #   ZEBRAD_CONFIG    path of your own zebrad.toml. Everything above is then ignored.
@@ -140,9 +147,21 @@ miner_address = "$MINER_ADDRESS"
 internal_miner = true
 TOML
     if [ -n "$tag" ]; then echo "extra_coinbase_data = \"$tag\""; fi
+    case "${SOLO_BOOTSTRAP:-}" in
+      "" | 0) ;;
+      1) echo "tcash_testnet_solo_bootstrap = true" ;;
+      *) die "SOLO_BOOTSTRAP must be 1 or 0, not '$SOLO_BOOTSTRAP'." ;;
+    esac
   elif [ -n "${COINBASE_TAG:-}" ]; then
     die "COINBASE_TAG is set but MINER_ADDRESS is not."
+  elif [ "${SOLO_BOOTSTRAP:-0}" != 0 ]; then
+    die "SOLO_BOOTSTRAP is set but MINER_ADDRESS is not."
   fi
+  case "${CHECKPOINT_SYNC:-1}" in
+    1) ;;
+    0) printf '\n[consensus]\ncheckpoint_sync = false\n' ;;
+    *) die "CHECKPOINT_SYNC must be 1 or 0, not '$CHECKPOINT_SYNC'." ;;
+  esac
 }
 
 if [ -n "${ZEBRAD_CONFIG:-}" ]; then

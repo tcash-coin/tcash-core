@@ -101,8 +101,11 @@ impl FromStr for ZcashAddress {
 
         // Try decoding as a TEX or TCASH post-quantum transparent address (Bech32m)
         if let Ok(parsed) = CheckedHrpstring::new::<Bech32m>(s) {
-            // TCASH post-quantum transparent (PQ3) addresses.
-            let pq_net = match parsed.hrp().as_str() {
+            // TCASH post-quantum transparent (PQ3) addresses. The HRP is matched in either case so
+            // that an uppercase PQ3 address is reported as a malformed one, not as a foreign
+            // string (PLAN-PQ3-SPEC §8).
+            let hrp = parsed.hrp().as_str().to_ascii_lowercase();
+            let pq_net = match hrp.as_str() {
                 tcash_mainnet::HRP_PQ_TRANSPARENT_ADDRESS => Some(NetworkType::TcashMain),
                 tcash_testnet::HRP_PQ_TRANSPARENT_ADDRESS => Some(NetworkType::TcashTest),
                 tcash_regtest::HRP_PQ_TRANSPARENT_ADDRESS => Some(NetworkType::TcashRegtest),
@@ -111,6 +114,14 @@ impl FromStr for ZcashAddress {
             if let Some(net) = pq_net {
                 let data = parsed.byte_iter().collect::<Vec<_>>();
                 if !crate::tcash_pq::is_valid_data(&data) {
+                    return Err(ParseError::InvalidEncoding);
+                }
+                // Canonical encodings only (TCASH audit CR-03): the string must be exactly the
+                // encoding of its data, so each PQ3 address has one string. This refuses non-zero
+                // padding bits, a surplus 5-bit group (both ignored by `byte_iter`) and uppercase
+                // (encoders output lowercase; the decoder doesn't take BIP 350's optional
+                // uppercase form, as for every other Zcash Bech32 or Bech32m address here).
+                if encode_bech32::<Bech32m>(&hrp, &data) != s {
                     return Err(ParseError::InvalidEncoding);
                 }
                 return data

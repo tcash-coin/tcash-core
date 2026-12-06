@@ -170,6 +170,7 @@ impl Updater {
             miner_memo: None,
             internal_miner: false,
             internal_miner_threads: 1,
+            tcash_testnet_solo_bootstrap: false,
         };
 
         let tip_height = NetworkUpgrade::Nu5

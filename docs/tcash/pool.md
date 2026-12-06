@@ -60,10 +60,36 @@ miner_address = "tcutest1…"
 
 [rpc]
 listen_addr = "127.0.0.1:18532"   # never expose RPC beyond localhost
-enable_cookie_auth = false        # the pool sends a fixed user/password, which zebrad ignores
+rpc_user = "pool"
+rpc_password_file = "/etc/tcash-pool/rpc-password"
 ```
 
-Check it: `curl -s -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[]}' http://127.0.0.1:18532/`
+**RPC authentication.** zebrad's RPC can create blocks for its `miner_address` and reveals the node's
+state, so every request needs credentials. The pool supports both of zebrad's schemes (CHANGES POOL-11):
+
+- **Static credentials (recommended)**, as above. Make a random password once and let zebrad's and
+  the pool's users read it through a shared group (here `tcash-rpc`; mode 0640, no access for others):
+
+  ```sh
+  sudo groupadd --system tcash-rpc
+  sudo usermod -aG tcash-rpc <zebrad user> && sudo usermod -aG tcash-rpc <pool user>
+  sudo install -d -m 0750 -g tcash-rpc /etc/tcash-pool
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo tee /etc/tcash-pool/rpc-password >/dev/null
+  sudo chgrp tcash-rpc /etc/tcash-pool/rpc-password && sudo chmod 0640 /etc/tcash-pool/rpc-password
+  ```
+
+  In the pool config the daemon entry is `"user": "pool", "passwordFile": "/etc/tcash-pool/rpc-password"`.
+  zebrad reads the file at start, the pool at every request; to change the password, write the
+  file and restart zebrad.
+- **zebrad's cookie** (zebrad's default when no static credentials are set): zebrad writes
+  `<cookie_dir>/.cookie` with mode 0600 at each start, so only a pool running as **zebrad's own
+  user** can read it. Then the daemon entry is `"cookieFile": "<cookie_dir>/.cookie"`, and the pool
+  picks up the new cookie after a zebrad restart by itself.
+
+Don't run zebrad with `enable_cookie_auth = false` and no static credentials: its RPC is then open
+to every local process. HTTP Basic sends the password in clear, so keep RPC on localhost.
+
+Check it: `curl -s -u "pool:$(sudo cat /etc/tcash-pool/rpc-password)" -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[]}' http://127.0.0.1:18532/`
 must return a template (not "not synced").
 
 ## 2. Install the pool
@@ -89,11 +115,16 @@ sudo cp infra/s-nomp/tcash/pool_configs/tcash_testnet.json /etc/tcash-pool/pool_
 | File | Setting | Value |
 |---|---|---|
 | `pool_configs/tcash_testnet.json` | `address` | a TCASH Testnet transparent address (`Tm…`); zebrad must accept it (`validateaddress`) or the pool stops at start-up. It doesn't receive rewards |
-| | `daemons[0]` | zebrad's RPC (`127.0.0.1:18532`) |
+| | `daemons[0]` | zebrad's RPC (`127.0.0.1:18532`) and its credentials: `user` + `passwordFile`, or `cookieFile` (§1) |
 | | `ports` | stratum port (default 3333), start difficulty 0.001, vardiff 0.0002–64, target one share per 15 s |
 | | `paymentProcessing.enabled` | `false` (keep) |
+| | `blockRetention` | found blocks (and their rounds) kept in Redis while payouts are off; default 1000, 0 keeps all |
+| `config.json` `defaultPoolConfigs` | `maxConnections` / `maxConnectionsPerIP` | stratum connections per pool process (default 10000) and per IP address (default 64); 0 turns a cap off. Raise the per-IP cap for a farm behind one NAT address. With `tcpProxyProtocol` the per-IP cap is off (every socket comes from the proxy) |
+| | `handshakeTimeout` | seconds a new connection has to authorize (default 30) |
+| | `banning` | an IP address whose last `checkThreshold` shares are at least `invalidPercent` % invalid is banned for `time` seconds; counted per address, across reconnects |
+| `config.json` | `cliPort` | `0` (off). s-nomp's CLI port is unauthenticated and TCASH's pool doesn't use it (zebrad has no blocknotify); if you turn it on, keep `cliServer` on 127.0.0.1 |
 | `config.json` | `website.stratumHost` | the public host name miners connect to (shown on the pool website) |
-| | `website.host` / `port` | the stats website; keep it on localhost and put a reverse proxy in front if you publish it |
+| | `website.host` / `port` | the stats website; keep it on localhost and put a reverse proxy in front if you publish it. It sends a Content-Security-Policy; its five cdnjs files are pinned by `integrity` hash, so a proxy must not rewrite them. `website.keyGenerator` stays unset (it would ask the daemon for `dumpprivkey`) and `adminCenter` off |
 | | `redis` | the local Redis |
 
 Difficulty: 1 is a share target of 2^243 − 1; TCASH Testnet's minimum block difficulty (PoW limit
@@ -114,8 +145,20 @@ The start-up banner must show `Stratum Pool Server Started for tcash_testnet [TC
 For a service, run that command from a systemd unit as an unprivileged user with `Restart=always`,
 after `redis-server.service` and zebrad.
 
-Firewall: open only the stratum port to the internet. zebrad's RPC port, Redis and the s-nomp CLI
-port (`cliPort`, 17117) stay on localhost.
+Firewall: open only the stratum port to the internet. zebrad's RPC port and Redis stay on
+localhost (and the s-nomp CLI port, if you turn it on).
+
+Run it with `SNOMP_CONFIG`: without it `node init.js` reads s-nomp's upstream `config.json`, which
+is not TCASH's configuration.
+
+**Capacity.** One pool process verifies shares one at a time on its event loop: a TCASH (200, 9)
+share check takes about 0.2 ms (Apple M-series, POOL-13 measurement), so one process handles a few
+thousand shares per second, while vardiff aims at one share per miner every 15 s. The per-process
+connection cap (10000) is reached long before share checking saturates. For more, s-nomp's
+`clustering` runs one process per CPU (each applies its own caps; bans are shared through the
+master); it is untested with TCASH, and its processes pick their extranonce ranges at random, so
+test it on Testnet before relying on it. Moving share verification to worker threads would be a redesign of stratum-pool's
+synchronous share path and isn't needed at Testnet scale.
 
 ## 5. Miners
 
@@ -156,4 +199,6 @@ an automatic personalization); whether any closed-source miner's "auto" mode use
 | `Daemon reports address is not valid` | The pool `address` isn't a TCASH Testnet `Tm…` address |
 | `Content-Type: application/json is required` | A pool build without TCASH's stratum-pool; reinstall with `install.sh` |
 | `Daemon is still syncing` / no template | zebrad is not synced or has no peers |
+| `Unauthorized RPC access` / `RPC password file … is empty` / `RPC cookie file …` | The pool's daemon credentials don't match zebrad's `rpc_user`/`rpc_password_file`, or the pool can't read the file (§1) |
+| `Refused a connection from … (maxConnectionsPerIP)` | More connections from one address than `maxConnectionsPerIP`; raise it for a farm behind NAT |
 | `getblocktemplate call failed … socket hang up` once in a while | Seen a few seconds after start in the Regtest test; the pool retries and continues. Under investigation |

@@ -47,9 +47,15 @@ async fn tcash_testnet_internal_miner_mines_without_peers() -> Result<()> {
 
     let network = Network::new_tcash_testnet();
     let mut config = os_assigned_rpc_port_config(false, &network)?;
+    // A new chain from genesis, not the live one: TCASH Testnet's shipped checkpoints would
+    // route its first blocks to the checkpoint verifier, which only accepts the live chain's
+    // blocks (audit T5). Verify them in full instead, as a node past the checkpoints does.
+    config.consensus.checkpoint_sync = false;
     // No peers: the default test config has no initial peers, and TCASH never uses Zcash seeders.
     assert!(config.network.initial_peer_hostnames().is_empty());
     config.mining.internal_miner = true;
+    // A lone bootstrap node: mining with no peers needs the opt-in (PLAN P61 (2)).
+    config.mining.tcash_testnet_solo_bootstrap = true;
     config.mining.miner_address = Some(
         transparent::Address::from_pub_key_hash(NetworkKind::TcashTestnet, [0x7d; 20])
             .to_string()
@@ -141,6 +147,82 @@ async fn tcash_testnet_internal_miner_mines_without_peers() -> Result<()> {
     Ok(())
 }
 
+/// How long [`tcash_testnet_internal_miner_waits_for_peers`] watches a peerless miner.
+const NO_MINING_WINDOW: Duration = Duration::from_secs(30);
+
+/// TCASH (PLAN P61 (2)): without `mining.tcash_testnet_solo_bootstrap`, a TCASH Testnet node with
+/// the internal miner and no peers waits for peers: it says so at startup, `getblocktemplate`
+/// refuses because the node isn't synced, and it mines nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn tcash_testnet_internal_miner_waits_for_peers() -> Result<()> {
+    let _init_guard = zebra_test::init();
+
+    let network = Network::new_tcash_testnet();
+    let mut config = os_assigned_rpc_port_config(false, &network)?;
+    assert!(config.network.initial_peer_hostnames().is_empty());
+    config.mining.internal_miner = true;
+    assert!(
+        !config.mining.tcash_testnet_solo_bootstrap,
+        "off by default"
+    );
+    config.mining.miner_address = Some(
+        transparent::Address::from_pub_key_hash(NetworkKind::TcashTestnet, [0x7d; 20])
+            .to_string()
+            .parse()?,
+    );
+
+    let mut zebrad = testdir()?
+        .with_config(&mut config)?
+        .spawn_child(args!["start"])?
+        .with_timeout(Duration::from_secs(120))?;
+
+    zebrad.expect_stdout_line_matches("the internal miner waits for peers")?;
+    let rpc_address = read_listen_addr_from_logs(&mut zebrad, OPENED_RPC_ENDPOINT_MSG)?;
+    let client = RpcRequestClient::new(rpc_address);
+
+    // The RPC server opens before the embedded genesis block is committed; with TCASH Testnet's
+    // shipped checkpoints (audit T5) that commit can land after the first RPC call, and the
+    // refusal under test is about a node that has a tip. Wait for genesis first.
+    let genesis = network.genesis_hash().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let best = client
+            .text_from_call("getbestblockhash", "[]")
+            .await
+            .map_err(|err| eyre!(err))?;
+        if best.contains(&genesis) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "genesis must be committed on startup, got {best}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let response = client
+        .text_from_call("getblocktemplate", "[]")
+        .await
+        .map_err(|err| eyre!(err))?;
+    assert!(
+        response.contains("not synced to the chain tip"),
+        "getblocktemplate must refuse on a peerless node without the opt-in, got {response}"
+    );
+
+    tokio::time::sleep(NO_MINING_WINDOW).await;
+    let info: GetBlockchainInfoResponse = client
+        .json_result_from_call("getblockchaininfo", "[]")
+        .await
+        .map_err(|err| eyre!(err))?;
+    assert_eq!(info.blocks(), Height(0), "a peerless node must not mine");
+
+    zebrad.kill(false)?;
+    let output = zebrad.wait_with_output()?;
+    output.assert_failure()?.assert_was_killed()?;
+
+    Ok(())
+}
+
 /// The chain tip height and the Ironwood pool's value, from one `getblockchaininfo` response.
 async fn tip_and_ironwood_pool(client: &RpcRequestClient) -> Result<(u32, u64)> {
     let info: serde_json::Value = client
@@ -187,8 +269,14 @@ async fn tcash_testnet_internal_miner_pays_ironwood() -> Result<()> {
     .encode(&NetworkType::TcashTest);
 
     let mut config = os_assigned_rpc_port_config(false, &network)?;
+    // A new chain from genesis, not the live one: TCASH Testnet's shipped checkpoints would
+    // route its first blocks to the checkpoint verifier, which only accepts the live chain's
+    // blocks (audit T5). Verify them in full instead, as a node past the checkpoints does.
+    config.consensus.checkpoint_sync = false;
     assert!(config.network.initial_peer_hostnames().is_empty());
     config.mining.internal_miner = true;
+    // A lone bootstrap node: mining with no peers needs the opt-in (PLAN P61 (2)).
+    config.mining.tcash_testnet_solo_bootstrap = true;
     config.mining.miner_address = Some(miner_address.parse()?);
 
     let mut zebrad = testdir()?

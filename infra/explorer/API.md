@@ -1,17 +1,17 @@
 # TCASH Explorer API (v2)
 
 This is the contract between the explorer backend (`infra/explorer/`, the `tcash-explorer` binary) and any front end:
-the explorer pages in the website repo, the website's homepage panel, and third-party tools. It's self-contained:
+the explorer's web pages, the website's homepage panel, and third-party tools. It's self-contained:
 everything a client needs is on this page. The contract tests (`tests/api_contract.rs`) check every example
 marked `<!-- example ... -->` below against the server's real responses: every key, its JSON type and its nesting
 must match. When an example here changes, the server must change with it, and the reverse.
 
 - **Hostnames:** `https://explorer.<domain>` for browsers, with networks as path prefixes: Testnet at
   `https://explorer.<domain>/testnet/` (this API at `/testnet/api/v2/...`, the feed at `/testnet/api/v2/live`), Mainnet at
-  the root once it launches. The front end's Worker strips the prefix and proxies to each network's backend origin,
-  which serves this API **without** a prefix (Testnet backend: `https://testnet-explorer.<domain>`), forwarding the
-  browser's `Origin` (so `--ws-allowed-origin` is `https://explorer.<domain>`). The JSON
-  API is under `/api/v2/`, the live feed is `wss://<host>/api/v2/live`.
+  the root once it launches. The backend serves this API **without** a network prefix: a reverse proxy may strip
+  the prefix and forward requests (including WebSocket upgrades) to the backend as its upstream. Set
+  `--ws-allowed-origin` to the public origin the browser sees (e.g. `https://explorer.<domain>`). On the backend
+  itself, the JSON API is under `/api/v2/` and the live feed is `wss://<host>/api/v2/live`.
 - **v1 stays.** `/api/v1/status`, `/api/v1/block/{id}`, `/api/v1/tx/{txid}` and `/api/v1/address/{address}` keep
   their v1 shapes (README), and the server-rendered HTML pages (`/`, `/block/…`, `/tx/…`, `/address/…`,
   `/search`) stay as the no-JavaScript fallback. v1 reads zebrad directly; v2 reads the explorer's own index.
@@ -514,6 +514,8 @@ more (the explorer tracks details of at most 5,000). `updated` is the last poll 
 | `fees` | `zat` | Sum of fees |
 | `ironwood_pool` | `zat` | The Ironwood pool after the bucket's last block |
 | `shielded_share` | `fraction` | Fully shielded ÷ non-coinbase transactions; `null` if the bucket has none |
+| `shielded_transactions` | `tx` | Fully shielded transactions (as `shielded_tx_count`); with `noncoinbase_transactions`, a range-wide share is Σ`shielded_transactions` ÷ Σ`noncoinbase_transactions` |
+| `noncoinbase_transactions` | `tx` | Transactions other than the coinbase |
 | `pq3_value` | `zat` | Value in unspent PQ3 outputs after the bucket's last block |
 | `pq3_transactions` | `tx` | Transactions with a PQ3 input or output |
 | `supply` | `zat` | Chain supply after the bucket's last block |

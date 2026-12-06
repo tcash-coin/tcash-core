@@ -26,9 +26,10 @@ covered by **one `SHA256SUMS`, signed once** ([Release order](#release-order-two
 | `tcash-nheqminer-cuda-<version>-linux-x86_64.tar.gz` | **Separate, GPL-3.0:** `tcash-nheqminer-cuda` (nheqminer with the NVIDIA CUDA solver `cuda_djezo`), its GPU self-test (`gpu-selftest.sh`, `tcash-verify`), `COPYING` (GPL-3.0), MIT licence, tcash-verify's MIT and Apache-2.0 licences, `README.txt`, `BUILD-INFO.txt`. Never inside the main tarball; `tcash install --gpu` fetches it ([GPU miner package](#gpu-miner-package)) |
 | `tcash-<version>-macos-aarch64.tar.gz` | The same programs for macOS 11 or newer on Apple Silicon, **without `tcash-nheqminer`** (the pool miner is Linux x86-64 only), unsigned ([macOS](#macos-apple-silicon)) |
 | `install.sh` | The one-line installer, `release/install.sh` of the release commit; both build scripts copy it next to their archive and list it in their `SHA256SUMS` |
-| `SHA256SUMS` | The SHA-256 of every archive (Linux, macOS, the GPU package) and of `install.sh`, one line each; from P56 also `IMAGE-DIGESTS` |
+| `IMAGE-DIGESTS` | The `tcash-node` image's digests (PLAN P56 (6)): the multi-arch index (what `docker pull <image>@sha256:…` names) and the per-architecture image manifests, with the commit it was built from. Generated once the image is pushed, before `SHA256SUMS` is signed ([Release order](#release-order-two-archives-one-signature), step 3) |
+| `SHA256SUMS` | The SHA-256 of every archive (Linux, macOS, the GPU package), of `install.sh` and of `IMAGE-DIGESTS`, one line each |
 | `SHA256SUMS.minisig` | The minisign signature of `SHA256SUMS`, made once over all lines; with the Testnet release key for Testnet releases, with the Mainnet release key for Mainnet ([Signing](#signing)) |
-| `ghcr.io/tcash-coin/tcash-node:<version>` | zebrad and `tcash-keygen` for `linux/amd64` and `linux/arm64` |
+| `ghcr.io/tcash-coin/tcash-node:<version>` | zebrad and `tcash-keygen` for `linux/amd64` and `linux/arm64`; verified through `IMAGE-DIGESTS` (pull by digest). `:testnet` is a moving tag for the newest Testnet release |
 
 The binaries need glibc 2.36 or newer (Debian 12, Ubuntu 24.04, Fedora 37 or newer), because the
 build container is Debian 12. `zebrad` and the wallet bundle RocksDB and use the system's `libstdc++.so.6` and
@@ -147,8 +148,11 @@ release/install.sh` before a release.
 
 ## Release order: two archives, one signature
 
-The Linux and macOS archives are built on different machines, but the release has one
-`SHA256SUMS` and one signature over it. `tcash install` picks its platform's line from it.
+The Linux and macOS archives and the image are built on different machines, but the release has
+one `SHA256SUMS` and one signature over it. `tcash install` picks its platform's line from it.
+Everything the signature covers must exist before it is made: the image is built and pushed, and
+`IMAGE-DIGESTS` written, **before** the merge and the signature (audit T8; v0.1.0-testnet was
+released in this order).
 
 1. **Linux x86-64 machine:** `release/check-reproducible.sh <version>` → `release/repro/a/`
    (`tcash-<version>-linux-x86_64.tar.gz`, `install.sh`, `SHA256SUMS`); the GPU package
@@ -156,23 +160,49 @@ The Linux and macOS archives are built on different machines, but the release ha
 2. **A Mac (Apple Silicon):** `release/check-reproducible.sh --macos <version>` (or
    `release/build-macos.sh <version>`) → `tcash-<version>-macos-aarch64.tar.gz`, `install.sh` and
    its `SHA256SUMS`.
-3. **Collect** every archive, `install.sh` and every partial `SHA256SUMS` in one directory, and
-   merge them; both builds list the same `install.sh` line, which `sort -u` keeps
-   once; every name must then appear once (two different `install.sh` lines mean the builds were
-   not of one commit: stop), and every file must match:
+3. **The image:** build and push `ghcr.io/tcash-coin/tcash-node:<version>` for both
+   architectures from a `git archive` of the tag (`docker/tcash-node/README.md`, "Multi-arch";
+   checklist step 8), then write `IMAGE-DIGESTS` from the registry. `COMMIT` is the full commit
+   the image was built from (its `TCASH_COMMIT`); the attestation manifests (`unknown/unknown`)
+   are left out. Needs `docker buildx` and `jq`:
 
    ```sh
-   cat linux/SHA256SUMS cuda/SHA256SUMS macos/SHA256SUMS | sort -u > SHA256SUMS
+   VERSION=<version> COMMIT=<full commit> IMAGE=ghcr.io/tcash-coin/tcash-node
+   manifest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}')
+   index=$(printf '%s' "$manifest" | jq -r .digest)
+   {
+     echo "# TCASH $VERSION: tcash-node Docker image, built from commit $COMMIT"
+     echo "# Pull by digest to get exactly this image, e.g.:"
+     echo "#   docker pull $IMAGE@$index"
+     echo "$IMAGE:$VERSION  $index  multi-arch index"
+     printf '%s' "$manifest" | jq -r '.manifests[] | select(.platform.os != "unknown")
+       | "\(.platform.os)/\(.platform.architecture)  \(.digest)"'
+   } > IMAGE-DIGESTS
+   cat IMAGE-DIGESTS        # the index line, then linux/amd64 and linux/arm64
+   ```
+
+   (Run against `v0.1.0-testnet` with its commit, this reproduces that release's `IMAGE-DIGESTS`
+   byte for byte.)
+4. **Collect** every archive, `install.sh`, `IMAGE-DIGESTS` and every partial `SHA256SUMS` in one
+   directory, and merge them, adding the line for `IMAGE-DIGESTS`; both builds list the same
+   `install.sh` line, which `sort -u` keeps once; every name must then appear once (two different
+   `install.sh` lines mean the builds were not of one commit: stop), and every file must match:
+
+   ```sh
+   { cat linux/SHA256SUMS cuda/SHA256SUMS macos/SHA256SUMS; sha256sum IMAGE-DIGESTS; } | sort -u > SHA256SUMS
    test "$(awk '{print $2}' SHA256SUMS | sort | uniq -d)" = ""    # no name twice
+   grep -q '  IMAGE-DIGESTS$' SHA256SUMS                           # the image is covered
    sha256sum -c SHA256SUMS                                         # with all files here: every line OK
    ```
 
-4. **Sign once** with the release key of the release's network (PLAN P48; [Signing](#signing)):
+5. **Sign once** with the release key of the release's network (PLAN P48; [Signing](#signing)):
    `minisign -S -s <secret key> -m SHA256SUMS -t "TCASH <version>"`, then verify as a
-   user would: `minisign -V -P <public key> -m SHA256SUMS`.
-5. Publish all archives, `SHA256SUMS` and `SHA256SUMS.minisig` together (checklist step 11).
-   Anyone can check the Linux archive against it: `release/check-reproducible.sh <version>
-   <version> --against SHA256SUMS` compares only the line of the archive it built.
+   user would: `minisign -V -P <public key> -m SHA256SUMS`. Never sign before step 3: an image
+   pushed after the signature is not covered by it, and `SHA256SUMS` can't change once signed.
+6. Publish all archives, `install.sh`, `IMAGE-DIGESTS`, `SHA256SUMS` and `SHA256SUMS.minisig`
+   together (checklist step 12). Anyone can check the Linux archive against it:
+   `release/check-reproducible.sh <version> <version> --against SHA256SUMS` compares only the
+   line of the archive it built.
 
 ## Reproducible builds
 
@@ -246,10 +276,11 @@ runbook. What the repository needs:
   the announcement is the revocation (and a `tcash` release that drops the old key from
   `RELEASE_PUBLIC_KEYS`).
 
-**Sign a release (checklist step 7)**
+**Sign a release (checklist step 9)**
 
 1. Note the SHA-256 of the merged `SHA256SUMS` (`sha256sum SHA256SUMS`) on the machine that merged
-   it, and check it again where the key signs.
+   it, and check it again where the key signs. It must list `IMAGE-DIGESTS` (the image is pushed
+   and its digests written first: [Release order](#release-order-two-archives-one-signature)).
 2. Sign: `minisign -S -s <secret key> -m SHA256SUMS -t "TCASH <version>"`, or with a minimum
    version, `-t "TCASH <version> min=<version>"` ([Revoking a release](#revoking-a-release)).
    This writes `SHA256SUMS.minisig`. The `-t` text is signed too, and shown to users who verify.
@@ -266,7 +297,9 @@ sha256sum -c --ignore-missing SHA256SUMS                     # macOS: shasum -a 
 
 The first command must print `Signature and comment signature verified` and
 `Trusted comment: TCASH <version>`; the second, `tcash-<version>-linux-x86_64.tar.gz: OK` (or
-`…-macos-aarch64.tar.gz: OK`). On macOS, then `xattr -dr com.apple.quarantine .` in the unpacked
+`…-macos-aarch64.tar.gz: OK`), and `IMAGE-DIGESTS: OK` when it was downloaded too; the image is
+then pulled by the index digest that file names (`docker pull
+ghcr.io/tcash-coin/tcash-node@sha256:<index digest>`). On macOS, then `xattr -dr com.apple.quarantine .` in the unpacked
 directory ([macOS](#macos-apple-silicon)).
 minisign is packaged by Debian, Ubuntu, Fedora, Arch, Homebrew and others (`minisign`).
 
@@ -324,14 +357,16 @@ more than a grace period) would close the first gap, at the price of re-signing 
 periodically and depending on the local clock; it is not implemented (an owner decision, if
 wanted).
 
-**The Docker image (audit FC-16): signing is decided with the release (PLAN P49 (7)).** The
-options are to sign the image (cosign, with a key kept like the release key) or to list its digest
-in `SHA256SUMS` before that file is signed, so the minisign signature covers it. Until that
-decision, the image is unsigned: the release notes give its digest, the image README tells users
-to run it by digest or version tag rather than the moving `:testnet`, and the notes' text is
-covered by nothing stronger than the repository itself. Either way, the image is built from a
-`git archive` of the tag with its full commit as `TCASH_COMMIT` (the build fails without it), not
-from a working tree (`docker/tcash-node/README.md`, "Build the image").
+**The Docker image (audit FC-16): verified through its digests (decided, PLAN P56 (6)).** The
+image itself is not signed (no cosign for the Testnet). Its digests are written to `IMAGE-DIGESTS`
+(the multi-arch index and each architecture's manifest), and that file is listed in `SHA256SUMS`
+before it is signed, so the minisign signature covers the image: a user verifies `SHA256SUMS`,
+checks `IMAGE-DIGESTS` against it, and pulls `ghcr.io/tcash-coin/tcash-node@sha256:<index digest>`;
+Docker checks the digest on every pull. The docs and release notes pull by digest; `:testnet` is
+only the moving tag for the newest Testnet release, and whoever can push to the registry can move
+it. The image is built from a `git archive` of the tag with its full commit as `TCASH_COMMIT` (the
+build fails without it), not from a working tree (`docker/tcash-node/README.md`, "Build the
+image").
 
 ## Checklist
 
@@ -346,11 +381,25 @@ moving tag `testnet` points at the newest Testnet release. There is no `latest` 
    been reset (P24), and the live Testnet runs this code. (On 2026-12-04 a node built from `main`
    connected to the live Testnet nodes but could not sync past the genesis block: the live chain
    was still the one from before the reset.)
+   **Checkpoints first (audit T5):** regenerate TCASH Testnet checkpoints from our own synced node
+   and compare with the explorer, then merge the new list before the suites run. On a machine whose
+   zebrad is fully synced to the live Testnet (cookie auth as in production):
+   `tools/tcash-testnet-checkpoints.py --rpc http://127.0.0.1:18532 --cookie <cache_dir>/.cookie > node.txt`,
+   then `tools/tcash-testnet-checkpoints.py --explorer https://explorer.tcash.one/testnet/api/v2 --compare node.txt`
+   (it must say the file agrees). Copy `node.txt` over
+   `zebra/zebra-chain/src/parameters/checkpoint/tcash-test-checkpoints.txt`, update the recorded last
+   checkpoint and tip in `zebra-chain/src/parameters/network/tests/tcash.rs`
+   (`TCASH_TESTNET_LAST_CHECKPOINT`), and add a CHANGES.md row
+   naming the node, the tip and the comparison (PLAN I9). The script stops 1,000 blocks below the
+   tip and checks every block's link to its parent. Never take the list from the explorer alone,
+   and never ship it after a Testnet reset until the new chain has been regenerated this way (the
+   reset leaves it genesis-only).
 2. [ ] zebrad's built-in TCASH Testnet seeder list names `testnet.seeder.tcash.one:18533`
    (`DEFAULT_TCASH_TESTNET_PEERS` in `zebra/zebra-network/src/config.rs`; it is empty as of REL1).
    This is a separate, reviewed Zebra change (owner's decision 2026-12-03, P32). Check: a node
    whose config only sets `network = "TcashTestnet"` finds peers.
-3. [ ] The release public key is built into `tcash` (`RELEASE_PUBLIC_KEYS` in
+3. [ ] `cli/Cargo.toml`'s workspace `version` is the release's number (`v0.1.1-testnet` → `0.1.1`), so `tcash --version`
+   names it (update `cli/Cargo.lock` with `cargo update -w`). The release public key is built into `tcash` (`RELEASE_PUBLIC_KEYS` in
    `cli/tcash-core/src/names.rs`, "Signing"): without it the archive's `tcash install` fails.
    The facts users will read are current: the genesis hash, ports and seeder in
    `docs/tcash/operators.md`, `docs/tcash/mining.md`, `release/README-binaries.txt` and
@@ -364,20 +413,31 @@ moving tag `testnet` points at the newest Testnet release. There is no `latest` 
 
 6. [ ] Tag the commit and push the tag: `git tag -a <version> -m "TCASH <version>"`, then
    `git push origin <version>`. A pushed tag is never moved: a mistake means a new version.
-7. [ ] Build: `release/check-reproducible.sh <version>` on the Linux x86-64 machine. Keep
-   `release/repro/a/`: the tarball and `SHA256SUMS` in it are the release files. Build the GPU
+7. [ ] Build the archives: `release/check-reproducible.sh <version>` on the Linux x86-64 machine.
+   Keep `release/repro/a/`: the tarball and `SHA256SUMS` in it are the release files. Build the GPU
    package (`release/build-cuda.sh <version>`), check it on an NVIDIA machine
-   ([GPU miner package](#gpu-miner-package)), and append its `SHA256SUMS` line.
+   ([GPU miner package](#gpu-miner-package)), and keep its `SHA256SUMS` line.
    On an Apple Silicon Mac: `release/check-reproducible.sh --macos <version>` (keep
-   `release/repro-macos/a/`).
-   **Required before signing** (audit FC-32 (d)): a second machine, not the one that built the
-   release, runs `release/check-reproducible.sh <version> <version> --against SHA256SUMS` (the
-   main tarball's line) and prints `REPRODUCIBLE`; the key then signs what two machines built.
-   Merge the three `SHA256SUMS` into one and sign it once with the release key of the network
-   ([Release order](#release-order-two-archives-one-signature), "Signing"). `BINARIES.sha256` is a build diagnostic (it
-   narrows a mismatch down to one binary), not a release file: it is not signed and is not
-   published.
-8. [ ] Smoke-test the tarball on a clean Debian 12 or Ubuntu 24.04 machine that isn't the build
+   `release/repro-macos/a/`). **Don't sign yet** (step 9). `BINARIES.sha256` is a build
+   diagnostic (it narrows a mismatch down to one binary), not a release file: it is not signed and
+   is not published.
+8. [ ] Build and push the image for both architectures from a `git archive` of the tag
+   (`docker/tcash-node/README.md`, "Multi-arch"), tagged `<version>`. Run
+   `docker/tcash-node/test-image.sh ghcr.io/tcash-coin/tcash-node:<version>` on an amd64 and an
+   arm64 machine, and sync one node to the Testnet tip. Then write `IMAGE-DIGESTS` with the
+   command in [Release order](#release-order-two-archives-one-signature), step 3, and check it
+   names the index and both `linux/amd64` and `linux/arm64`. The image is verified through
+   these digests in the signed `SHA256SUMS` (decided, PLAN P56 (6); "Signing"); it is not
+   cosign-signed. Moving `:testnet` waits for step 9.
+9. [ ] Merge and sign. **Required before signing** (audit FC-32 (d)): a second machine, not the one
+   that built the release, runs `release/check-reproducible.sh <version> <version> --against
+   SHA256SUMS` (the main tarball's line) and prints `REPRODUCIBLE`; the key then signs what two
+   machines built. Merge the three partial `SHA256SUMS` and the line for `IMAGE-DIGESTS` into one
+   and sign it once with the release key of the network
+   ([Release order](#release-order-two-archives-one-signature), steps 4–5; "Signing"). Then move
+   the `testnet` tag to the signed image:
+   `docker buildx imagetools create -t ghcr.io/tcash-coin/tcash-node:testnet ghcr.io/tcash-coin/tcash-node@<index digest from IMAGE-DIGESTS>`.
+10. [ ] Smoke-test the tarball on a clean Debian 12 or Ubuntu 24.04 machine that isn't the build
    machine: unpack, `./zebrad --version` shows the tag's commit, and a node with
    `network = "TcashTestnet"` syncs to the Testnet tip and mines a block. Then, as a new user
    with an empty `~/.tcash`, follow the archive's `README.txt` ("Get started with tcash") once
@@ -387,32 +447,26 @@ moving tag `testnet` points at the newest Testnet release. There is no `latest` 
    **in a browser** (so it is quarantined), following its `README.txt`: after `xattr -dr
    com.apple.quarantine .` the programs run, `./tcash install --url ..` reports
    `"macos_quarantine": {"cleared": true, …}`, and the node syncs and mines a block.
-9. [ ] Decide whether the image is signed, and how ("Signing", PLAN P49 (7)). Build and push the
-   image for both architectures from a `git archive` of the tag (`docker/tcash-node/README.md`,
-   "Multi-arch"), tagged `<version>`. Run
-   `docker/tcash-node/test-image.sh ghcr.io/tcash-coin/tcash-node:<version>` on an amd64 and an
-   arm64 machine, and sync one node to the Testnet tip. Then move the `testnet` tag:
-   `docker buildx imagetools create -t ghcr.io/tcash-coin/tcash-node:testnet ghcr.io/tcash-coin/tcash-node:<version>`.
-   Record the image digest for the release notes.
-
 **Publish**
 
-10. [ ] Publish the source first (P16, P19): the cleaned public repository, including
+11. [ ] Publish the source first (P16, P19): the cleaned public repository, including
    `infra/nheqminer` at the release commit. The miner binary must not be distributed before its
    source is public (`docs/tcash/mining.md`, "Release checklist").
-11. [ ] Write the release notes from `RELEASE-NOTES-TEMPLATE.md`. Create the GitHub release on the
+12. [ ] Write the release notes from `RELEASE-NOTES-TEMPLATE.md` (the image's digests copied from
+    `IMAGE-DIGESTS`). Create the GitHub release on the
     public repository from the tag, and attach both archives (Linux and macOS), the GPU package,
-    `install.sh`, `SHA256SUMS` and `SHA256SUMS.minisig`. Mark it the **latest** release (the
+    `install.sh`, `IMAGE-DIGESTS`, `SHA256SUMS` and `SHA256SUMS.minisig`. Mark it the **latest** release (the
     installer and `tcash update` read `releases/latest/download/`). Then the website serves this
     release's `install.sh` at `https://tcash.one/install.sh` (checked against the signed
     `SHA256SUMS`), and on a clean Linux x86-64 machine and a clean Apple Silicon Mac `curl -fsSL
     https://tcash.one/install.sh | sh`, `tcash init`, `tcash mine start` install this version,
     report `"signature_verified": true` in `tcash install`'s manifest (`~/.tcash/bin/MANIFEST.json`)
     and mine a block.
-12. [ ] On a machine that had no part in the build: download the release files, and follow the
-    notes' "Verify your download" exactly as written. Pull the image by the digest in the notes.
-13. [ ] Make the `tcash-node` package on ghcr.io public.
-14. [ ] Record the release in the project status, and update the website's download links.
+13. [ ] On a machine that had no part in the build: download the release files, and follow the
+    notes' "Verify your download" exactly as written, including the image: `IMAGE-DIGESTS` checks
+    against the signed `SHA256SUMS`, and `docker pull` by its index digest works.
+14. [ ] Make the `tcash-node` package on ghcr.io public.
+15. [ ] Record the release in the project status, and update the website's download links.
 
 **If something is wrong after publishing:** don't replace files or move tags. Publish a new patch
 version, and mark the bad release as withdrawn in its notes, with the reason.

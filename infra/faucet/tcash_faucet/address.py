@@ -365,9 +365,16 @@ def parse(text, network):
     if hrp == net["pq_hrp"]:
         # TCASH post-quantum transparent (PQ3) address: Bech32m, algorithm byte 0x01 (SLH-DSA-SHA2-128s) + 32-byte
         # key hash (PLAN-PQ3-SPEC §4). tcash-wallet can pay it since P36 (CHANGES WPQ-3).
-        if variant != "bech32m" or len(data) != PQ3_ADDRESS_DATA_LENGTH or data[0] != PQ3_ALG_SLH_DSA_SHA2_128S:
+        # Canonical form only, as librustzcash decodes it (PLAN-PQ3-SPEC §8, audit CR-03): lowercase (an
+        # uppercase tcpq address is refused, not normalised) and zero padding (bech32_decode is strict).
+        if (
+            variant != "bech32m"
+            or text != text.lower()
+            or len(data) != PQ3_ADDRESS_DATA_LENGTH
+            or data[0] != PQ3_ALG_SLH_DSA_SHA2_128S
+        ):
             raise AddressError("invalid", "That is not a valid post-quantum (tcpq) address.")
-        return Address(text.lower(), "pq3")
+        return Address(text, "pq3")
 
     what = FOREIGN_HRPS.get(hrp)
     if what is None:

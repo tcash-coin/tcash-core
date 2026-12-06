@@ -18,6 +18,7 @@ pub mod error;
 pub mod fsutil;
 pub mod gpu;
 pub mod install;
+pub mod logscan;
 pub mod mining;
 pub mod names;
 pub mod network;

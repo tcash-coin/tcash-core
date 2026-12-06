@@ -261,6 +261,7 @@ of its value. A block containing such an output stays valid. Zcash networks are 
 | TEX equivalent | none for now **(choice, Q-PQ3-5)** |
 | UA receiver | new data typecode **(choice, Q-PQ3-6)**, payload `alg ‖ key_hash`. TCASH wallets put it in UAs instead of P2PKH (Q11a) |
 | Rules | an unknown `alg` is a decoding error; TCASH HRPs only, never valid on Zcash (L3 pattern) |
+| Canonical form | a decoder accepts a PQ3 address only if it is exactly the Bech32m encoding of its 33 data bytes (audit CR-03, AUD2-4): 53 data characters, the one padding bit zero, no surplus 5-bit group, **lowercase only**. BIP 350 lets decoders take an all-uppercase string; TCASH does not, as librustzcash already treats every Zcash Bech32 and Bech32m address, so each receiver has exactly one string (index and match by the string itself). An uppercase or otherwise non-canonical `tcpq` string is a decoding error (`InvalidEncoding`), never normalised. Mixed case is invalid Bech32m anyway. Encoders output lowercase. Test vectors (Mainnet, `alg` 0x01, key hash 0x42 × 32): canonical `tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyy8d4t0l`; refused: `tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpy96mp7jd` (padding bit set), `tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyyplt2gz0` (surplus group) and the canonical string in uppercase |
 
 ## 9. Keys (wallet; not consensus)
 

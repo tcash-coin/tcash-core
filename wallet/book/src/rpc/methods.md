@@ -242,6 +242,27 @@ Stop the running zallet process.
 - Works for non windows targets only.
 - Works only if the network of the running zallet process is `Regtest`.
 
+## `tcash_getaddressatindex`
+
+Returns what the wallet holds at one diversifier index of an account, without
+deriving or storing anything (a cheap lookup: `z_listaccounts true` lists every
+address of every account).
+
+The result's `status` says how the index is held: "requested" (handed out by
+`z_getaddressforaccount`; `address` and `receiver_types` are what it returns for the
+index again, and other receiver types are refused), "recorded" (stored by the wallet
+itself, for example when it found a payment to the index while scanning, as after a
+seed restore; `z_getaddressforaccount` hands it out with any receiver types),
+"reserved" (stored in advance, never handed out) or "none". `stored_address` and
+`stored_receiver_types` are what the wallet stores and watches at the index (a PQ3
+receiver is watched separately), and `exposed_at_height` the height from which it
+may have been in use.
+
+#### Arguments
+- `account` (string or numeric, required) Either the UUID or the ZIP 32 account
+  index of the account.
+- `diversifier_index` (numeric, required) The diversifier index to look up.
+
 ## `validateaddress`
 
 Validate a transparent Zcash address, returning information about it.
@@ -386,7 +407,12 @@ re-deriving it (via a subsequent call to `z_getaddressforaccount` with the same
 account and index) will produce the same address with the same list of receiver
 types. An error will be returned if a different list of receiver types is
 requested, including when the empty list `[]` is provided (if the default receiver
-types don't match).
+types don't match). The error (code -4) names the address held at that index and
+its receiver types.
+On TCASH networks this applies to indices requested through this method; an index
+that the wallet recorded by itself (when it found a payment to it while scanning, as
+after a seed restore) is returned with the receiver types requested, and from then on
+is held with them.
 
 ## `z_getbalanceforaccount`
 

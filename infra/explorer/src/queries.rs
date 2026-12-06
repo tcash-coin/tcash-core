@@ -779,6 +779,20 @@ pub const SERIES: &[Series] = &[
         expr: "",
     },
     Series {
+        id: "shielded_transactions",
+        title: "Fully shielded transactions",
+        unit: "tx",
+        aggregate: Aggregate::Sum,
+        expr: "shielded_tx_count",
+    },
+    Series {
+        id: "noncoinbase_transactions",
+        title: "Non-coinbase transactions",
+        unit: "tx",
+        aggregate: Aggregate::Sum,
+        expr: "noncoinbase_tx_count",
+    },
+    Series {
         id: "pq3_value",
         title: "Value in PQ3 outputs",
         unit: "zat",

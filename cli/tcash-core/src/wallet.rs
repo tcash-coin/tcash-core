@@ -108,6 +108,15 @@ pub struct WalletState {
     /// `wallet backup --confirm --backup-confirmed` refuses (audit FC-31 (a)), since nobody can
     /// have written down a phrase that was never shown.
     pub phrase_revealed_at: Option<u64>,
+    /// The birthday height of the account `tcash` recovered for a restored phrase (audit T1):
+    /// recorded before `z_recoveraccounts` is called, so a run that dies in between still
+    /// reports the recovery. `None`: the account was created new (or before T1).
+    pub recovery_birthday: Option<u64>,
+    /// Since when (Unix time) the wallet has been seen scanned up to the synced node's tip
+    /// during that recovery, without falling behind again; `None` when it was last seen behind.
+    pub recovery_caught_up_at: Option<u64>,
+    /// When the recovery was over ([`RECOVERY_SETTLE`] after it first caught up).
+    pub recovery_done_at: Option<u64>,
 }
 
 impl WalletState {
@@ -119,6 +128,38 @@ impl WalletState {
             .filter(|p| Path::new(p).exists())
             .cloned()
             .collect()
+    }
+
+    /// The reminder `status`, `mine start` and `doctor` give while the recovery phrase's backup
+    /// isn't confirmed (PLAN P58: a reminder, not a gate); `None` once it is. After `wallet
+    /// backup --to-file` it says where the phrase was exported and that only the offline backup's
+    /// confirmation is missing (CLI UX1-5), instead of "not backed up yet".
+    pub fn backup_reminder(&self) -> Option<String> {
+        if self.backup_confirmed_at.is_some() {
+            return None;
+        }
+        let confirm = format!(
+            "once it is written down and stored offline, run: {} (without a terminal: {}), then delete the file",
+            names::cmd("wallet backup --confirm"),
+            names::cmd("wallet backup --confirm --backup-confirmed")
+        );
+        let left = self.phrase_files_left();
+        Some(match (left.as_slice(), self.phrase_files.is_empty()) {
+            ([], true) => format!(
+                "the recovery phrase is not backed up yet: the person views it on their own terminal ({}), writes it down, then: {}",
+                names::cmd("wallet backup --show"),
+                names::cmd("wallet backup --confirm")
+            ),
+            ([], false) => format!(
+                "Recovery phrase exported (the file is gone now); offline backup not confirmed yet: once it is written down and stored offline, run: {} (without a terminal: {})",
+                names::cmd("wallet backup --confirm"),
+                names::cmd("wallet backup --confirm --backup-confirmed")
+            ),
+            (files, _) => format!(
+                "Recovery phrase exported to {}; offline backup not confirmed yet: {confirm}",
+                files.join(", ")
+            ),
+        })
     }
 
     /// Reads the state, or the default if there is none.
@@ -140,6 +181,50 @@ impl WalletState {
             true,
         )
     }
+
+    /// Whether the account `tcash` recovered for a restored phrase is still recovering: the
+    /// wallet is scanning the chain from its start for the phrase's earlier payments (audit T1).
+    pub fn recovering(&self) -> bool {
+        self.recovery_birthday.is_some() && self.recovery_done_at.is_none()
+    }
+
+    /// Records what was seen of a recovering wallet at `now`: whether it was `caught_up` (scanned
+    /// up to the synced node's tip, its balance answering). The recovery is over once it has
+    /// stayed caught up for [`RECOVERY_SETTLE`]. Returns whether anything changed.
+    pub fn observe_recovery(&mut self, caught_up: bool, now: u64) -> bool {
+        if !self.recovering() {
+            return false;
+        }
+        let before = (self.recovery_caught_up_at, self.recovery_done_at);
+        match (caught_up, self.recovery_caught_up_at) {
+            (false, _) => self.recovery_caught_up_at = None,
+            (true, None) => self.recovery_caught_up_at = Some(now),
+            (true, Some(t)) if now.saturating_sub(t) >= RECOVERY_SETTLE.as_secs() => {
+                self.recovery_done_at = Some(now)
+            }
+            (true, Some(_)) => {}
+        }
+        before != (self.recovery_caught_up_at, self.recovery_done_at)
+    }
+}
+
+/// How long a recovering wallet must stay caught up before its recovery counts as over: two of
+/// the wallet's PQ3 gap checks (every 10 s, tcash-wallet's `PQ3_GAP_CHECK_INTERVAL`). Each
+/// check can find PQ3 payments near the end of the watched `tcpq` addresses, watch 20 more and
+/// queue a rescan from the birthday (FC-06b), which puts the wallet behind again (audit S13).
+pub const RECOVERY_SETTLE: Duration = Duration::from_secs(20);
+
+/// Records what was seen of the wallet's recovery ([`WalletState::observe_recovery`]) and returns
+/// whether it is still recovering. Best effort: the state file is written only when the recovery
+/// changes, and an error keeps the last recorded answer.
+pub fn observe_recovery(home: &Home, n: Network, caught_up: bool) -> bool {
+    let Ok(mut s) = WalletState::load(home, n) else {
+        return false;
+    };
+    if s.observe_recovery(caught_up, crate::now()) {
+        let _ = s.save(home, n);
+    }
+    s.recovering()
 }
 
 /// The wallet's `zallet.toml` for `config`. Authentication to zebrad and of the wallet's own RPC
@@ -474,13 +559,14 @@ pub fn start(home: &Home, config: &Config) -> Result<ProcessState> {
         return Ok(ProcessState::of(&m, false));
     }
     // Another program on the wallet's RPC port would answer `tcash`'s calls (audit FC-31 (f)).
-    let port = config.ports().wallet_rpc;
-    if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+    let busy = config.busy_ports(&[crate::config::PortSetting::WalletRpc]);
+    if let Some((_, port)) = busy.first() {
         return Err(Error::new(
             ErrorCode::Usage,
             format!("the wallet's RPC port {port} is in use by another program"),
         )
-        .hint("stop that program, or set another port in config.toml ([wallet] rpc_port)"));
+        // CLI UX1-4: a snippet with a free port.
+        .hint(config.busy_ports_fix(&busy, &home.config_file().display().to_string())));
     }
     let exe = prepare(home, config)?;
     let dir = home.wallet_dir(config.network);
@@ -744,25 +830,133 @@ pub const ACCOUNT_SYNC_WAIT: Duration = Duration::from_secs(120);
 
 /// [`ensure_account`], waiting at most `wait` for the wallet to sync first (exit 10 after it).
 pub fn ensure_account_within(home: &Home, config: &Config, wait: Duration) -> Result<String> {
-    let n = config.network;
-    let mut state = WalletState::load(home, n)?;
+    ensure_account_waiting(home, config, wait, &mut || {})
+}
+
+/// [`ensure_account_within`], calling `waiting` each time the wallet answers that it must sync
+/// first (every 2 s while it scans: for progress, CLI UX1-1).
+pub fn ensure_account_waiting(
+    home: &Home,
+    config: &Config,
+    wait: Duration,
+    waiting: &mut dyn FnMut(),
+) -> Result<String> {
+    let state = WalletState::load(home, config.network)?;
     if let Some(a) = &state.account_uuid {
         return Ok(a.clone());
     }
     let c = running_rpc(home, config)?;
+    ensure_account_with(home, config, &c, state, wait, waiting)
+}
+
+/// What [`ensure_account`] does, from the wallet's account list.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountAction {
+    /// The wallet has an account: use it and create nothing (also after a run that died
+    /// between the wallet making the account and `tcash` recording it).
+    Use(String),
+    /// A restored wallet without accounts: recover account 0 from the chain's start
+    /// (`z_recoveraccounts` at [`recovery_birthday`]), so that payments made before the restore
+    /// are found (audit T1).
+    Recover,
+    /// A new wallet without accounts: a new account whose birthday is the current tip
+    /// (`z_getnewaccount`); its seed can't have received anything before.
+    Create,
+}
+
+/// The decision behind [`ensure_account`]: `accounts` is `z_listaccounts`'s answer.
+pub fn account_action(restored: bool, accounts: &Value) -> AccountAction {
+    match accounts.as_array().and_then(|a| a.first()) {
+        Some(a) => AccountAction::Use(a["account_uuid"].as_str().unwrap_or_default().to_string()),
+        None if restored => AccountAction::Recover,
+        None => AccountAction::Create,
+    }
+}
+
+/// The birthday height of the account recovered for a restored phrase: the first block a
+/// TCASH wallet scans. Every TCASH network activates Sapling and every later upgrade (Ironwood,
+/// PQ3) at height 1 (zebra-chain `parameters/network/tcash.rs`), and the genesis block pays
+/// nothing a wallet holds; the wallet anchors this birthday on block 0's note commitment trees.
+/// A wallet setting, not a consensus value.
+pub fn recovery_birthday(n: Network) -> u64 {
+    match n {
+        Network::Mainnet | Network::Testnet | Network::Regtest => 1,
+    }
+}
+
+/// `z_recoveraccounts`'s parameters: account 0 of the seed `seedfp`, from `birthday`.
+fn recover_params(seedfp: &str, birthday: u64) -> Value {
+    json!([[{"name": "default", "seedfp": seedfp, "zip32_account_index": 0,
+              "birthday_height": birthday}]])
+}
+
+/// [`ensure_account_within`] with the wallet's RPC client. It lists the wallet's accounts
+/// first, so a rerun after a run that died once the wallet had made the account never makes a
+/// second one: `z_recoveraccounts` and `z_getnewaccount` add an account at each call.
+fn ensure_account_with(
+    home: &Home,
+    config: &Config,
+    c: &RpcClient,
+    mut state: WalletState,
+    wait: Duration,
+    waiting: &mut dyn FnMut(),
+) -> Result<String> {
+    let n = config.network;
     let accounts = c.call("z_listaccounts", json!([]))?;
-    let uuid = match accounts.as_array().and_then(|a| a.first()) {
-        Some(a) => a["account_uuid"].as_str().unwrap_or_default().to_string(),
-        None => {
-            if state.backup_confirmed_at.is_none() && requires_backup(n) {
-                return Err(Error::new(
-                    ErrorCode::BackupRequired,
-                    "the seed's backup has not been confirmed yet",
+    let action = account_action(state.restored, &accounts);
+    if !matches!(action, AccountAction::Use(_))
+        && state.backup_confirmed_at.is_none()
+        && requires_backup(n)
+    {
+        return Err(Error::new(
+            ErrorCode::BackupRequired,
+            "the seed's backup has not been confirmed yet",
+        )
+        .hint(backup_hint()));
+    }
+    let uuid = match action {
+        AccountAction::Use(uuid) => uuid,
+        AccountAction::Recover => {
+            let seedfp = state.seed_fingerprint.clone().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "the restored wallet's seed fingerprint is not recorded, so its account can't be recovered",
                 )
-                .hint(backup_hint()));
-            }
-            create_account(home, config, &c, wait)?
+            })?;
+            let birthday = recovery_birthday(n);
+            // Recorded before the call: a run that dies after the wallet made the account
+            // still reports it recovering.
+            state.recovery_birthday = Some(birthday);
+            state.recovery_caught_up_at = None;
+            state.recovery_done_at = None;
+            state.save(home, n)?;
+            let params = recover_params(&seedfp, birthday);
+            create_account(
+                home,
+                config,
+                c,
+                wait,
+                waiting,
+                "z_recoveraccounts",
+                params,
+                |v| {
+                    v["accounts"][0]["account_uuid"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string()
+                },
+            )?
         }
+        AccountAction::Create => create_account(
+            home,
+            config,
+            c,
+            wait,
+            waiting,
+            "z_getnewaccount",
+            json!(["default"]),
+            |v| v["account_uuid"].as_str().unwrap_or_default().to_string(),
+        )?,
     };
     if uuid.is_empty() {
         return Err(Error::new(
@@ -798,15 +992,28 @@ pub fn requires_backup(n: Network) -> bool {
     }
 }
 
-fn create_account(home: &Home, config: &Config, c: &RpcClient, wait: Duration) -> Result<String> {
+/// Makes the account with `method` (`z_getnewaccount` or `z_recoveraccounts`, with `params`),
+/// whose answer `uuid_of` reads; `waiting` hears each answer that the wallet must sync first.
+#[allow(clippy::too_many_arguments)]
+fn create_account(
+    home: &Home,
+    config: &Config,
+    c: &RpcClient,
+    wait: Duration,
+    waiting: &mut dyn FnMut(),
+    method: &str,
+    params: Value,
+    uuid_of: impl Fn(&Value) -> String,
+) -> Result<String> {
     // The wallet creates accounts only once it has synced to the node's tip.
     let deadline = Instant::now() + wait;
     loop {
-        match c.call("z_getnewaccount", json!(["default"])) {
-            Ok(v) => return Ok(v["account_uuid"].as_str().unwrap_or_default().to_string()),
+        match c.call(method, params.clone()) {
+            Ok(v) => return Ok(uuid_of(&v)),
             Err(e) if e.message.contains("sync required") && config.network == Network::Regtest => {
                 // A Regtest chain with only its genesis block never counts as synced: create the
-                // account offline instead.
+                // account offline instead (its birthday is the chain's start, so this also
+                // recovers a restored phrase's history).
                 with_wallet_stopped(home, config, || {
                     run_wallet(
                         home,
@@ -822,6 +1029,7 @@ fn create_account(home: &Home, config: &Config, c: &RpcClient, wait: Duration) -
                     .to_string());
             }
             Err(e) if e.message.contains("sync required") && Instant::now() < deadline => {
+                waiting();
                 std::thread::sleep(Duration::from_secs(2));
             }
             Err(e) if e.message.contains("sync required") => {
@@ -1021,6 +1229,10 @@ pub struct Balance {
     pub synced: bool,
     /// Whether the node has caught up with the network ([`crate::doctor::node_synced`]).
     pub node_synced: bool,
+    /// Whether the wallet is recovering a restored phrase's history (audit T1): it scans the
+    /// chain from its start, and `synced` stays `false` until that is over
+    /// ([`WalletState::recovering`]).
+    pub recovering: bool,
     /// The wallet's scanned height.
     pub wallet_height: Option<u64>,
     /// The node's height.
@@ -1145,9 +1357,14 @@ fn balance_of(home: &Home, config: &Config, account: &str, wait: Duration) -> Re
         Some(acct) => acct,
         None => {
             b.synced = false;
+            b.recovering = observe_recovery(home, config.network, false);
             return Ok(b);
         }
     };
+    b.recovering = observe_recovery(home, config.network, b.synced);
+    if b.recovering {
+        b.synced = false;
+    }
     b.pools = pool_balances(&acct);
     for pb in b.pools.values() {
         b.spendable_zat += pb.spendable_zat;
@@ -1603,37 +1820,85 @@ pub fn wait_node_mempool(
     }
 }
 
-/// A payment the wallet built but couldn't hand to the node because zebrad's mempool was
-/// disabled (FR1: the mempool closed again, or opened later than [`wait_node_mempool`] saw). The
-/// wallet stored the transaction before sending it and hands it to the node again at the next
-/// block (TCASH WR1), so repeating the payment could pay twice: the error says so, with a
-/// non-null hint.
+/// A payment the wallet built and stored but couldn't hand to the node (zebrad's mempool was
+/// disabled, FR1, or any other refusal of the broadcast; audit T7). The wallet stored the
+/// transaction before sending it and hands it to the node again at each new block (TCASH WR1),
+/// so the payment may still be made and repeating it could pay twice: the error says it is kept
+/// by the wallet, with its txid when the wallet names it, and not to repeat it, with a hint. The
+/// wallet's broadcast failures all start "SendTransaction: Transaction commit failed"; a payment
+/// it refused after storing it but could not mark failed (audit S1) is kept too. Any other
+/// failure (an earlier one, or a refusal the wallet marked failed) sent nothing and is left as
+/// it is.
 fn kept_by_wallet(e: Error) -> Error {
-    if e.code != ErrorCode::Rejected || !crate::node::mempool_disabled(&e.message) {
+    if e.code != ErrorCode::Rejected
+        || !(e.message.contains(BROADCAST_FAILED) || e.message.contains(NOT_MARKED_FAILED))
+    {
         return e;
     }
+    // The wallet names the kept transactions ("kept by the wallet as <txid>, <txid> (…") since
+    // T7; an older wallet does not.
+    let txids = e
+        .message
+        .split_once(KEPT_AS)
+        .map(|(_, rest)| {
+            rest.split(|c: char| !c.is_ascii_hexdigit())
+                .take_while(|t| t.len() == 64 || t.is_empty())
+                .filter(|t| t.len() == 64)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|t| !t.is_empty());
+    let cause = e
+        .message
+        .split_once(KEPT_AS)
+        .map_or(e.message.as_str(), |(cause, _)| {
+            cause.trim_end_matches("; ")
+        });
+    let kept = match &txids {
+        Some(t) => format!("kept by the wallet as {t}"),
+        None => "kept by the wallet".to_string(),
+    };
+    let wait = if crate::node::mempool_disabled(cause) {
+        "the node is still finishing sync; in a minute, "
+    } else {
+        ""
+    };
     Error::new(
         ErrorCode::Rejected,
         format!(
-            "{}; the wallet keeps the transaction it built and hands it to the node again at the next block: don't repeat the payment",
-            e.message
+            "{cause}; the transaction was {kept}, which hands it to the node again at the next block: do not repeat the payment"
         ),
     )
     .hint(format!(
-        "the node is still finishing sync; in a minute, check with {} (a sent payment shows as a lower balance) instead of repeating it",
+        "{wait}check with {} and {} (a sent payment shows as a lower balance) instead of repeating it",
+        names::cmd("wallet operations --json"),
         names::cmd("wallet balance --json")
     ))
 }
 
+/// How the wallet's error for a failed broadcast of a stored payment starts.
+const BROADCAST_FAILED: &str = "SendTransaction: Transaction commit failed";
+/// What precedes the kept transactions' ids in that error (tcash-wallet since audit T7).
+const KEPT_AS: &str = "kept by the wallet as ";
+/// How tcash-wallet says that it refused to send a payment it had built and stored but could
+/// not mark it failed (audit S1; a database error): the wallet may still hand it to the node, so
+/// it counts as kept. A refusal it marked failed sent nothing and is left as it is.
+const NOT_MARKED_FAILED: &str = "but the wallet could not mark transaction(s)";
+
 /// `wallet send` and `wallet shield` are not idempotent (audit FC-20): when the wallet may have
-/// accepted the request but its answer was lost (a timeout, the wallet stopping mid-request), the
-/// error says so and how to find out, instead of inviting a retry that would pay twice.
+/// accepted the request but its answer was lost (a timeout, the wallet stopping mid-request, an
+/// I/O error or an unreadable answer: audit T7), the error says so and how to find out, instead
+/// of inviting a retry that would pay twice. The code stays as it was ([`ErrorCode::Timeout`],
+/// [`ErrorCode::NotRunning`] or [`ErrorCode::Internal`]).
 fn outcome_unknown(e: Error) -> Error {
-    if !matches!(e.code, ErrorCode::Timeout | ErrorCode::NotRunning) {
+    if !matches!(
+        e.code,
+        ErrorCode::Timeout | ErrorCode::NotRunning | ErrorCode::Internal
+    ) {
         return e;
     }
     let message = format!(
-        "{}; the wallet may have accepted the payment: don't repeat it before checking",
+        "{}; outcome unknown: the wallet may have accepted the payment: don't repeat it before checking",
         e.message
     );
     Error::new(e.code, message).hint(format!(
@@ -1767,6 +2032,35 @@ pub fn backup_db(home: &Home, config: &Config, dir: Option<&Path>) -> Result<Pat
 mod tests {
     use super::*;
 
+    /// CLI UX1-5: an exported phrase (`wallet backup --to-file`) whose backup isn't confirmed is
+    /// "exported, offline backup not confirmed yet", not "not backed up yet".
+    #[test]
+    fn ux1_an_exported_phrase_only_needs_its_backup_confirmed() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = WalletState::default();
+        assert!(
+            s.backup_reminder()
+                .unwrap()
+                .starts_with("the recovery phrase is not backed up yet: ")
+        );
+        let file = d.path().join("phrase.txt");
+        std::fs::write(&file, "words").unwrap();
+        let f = file.display().to_string();
+        s.phrase_files = vec![f.clone()];
+        assert_eq!(
+            s.backup_reminder().unwrap(),
+            format!(
+                "Recovery phrase exported to {f}; offline backup not confirmed yet: once it is written down and stored offline, run: tcash wallet backup --confirm (without a terminal: tcash wallet backup --confirm --backup-confirmed), then delete the file"
+            )
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert!(s.backup_reminder().unwrap().starts_with(
+            "Recovery phrase exported (the file is gone now); offline backup not confirmed yet: "
+        ));
+        s.backup_confirmed_at = Some(1);
+        assert_eq!(s.backup_reminder(), None);
+    }
+
     /// FR1: right after it starts, the wallet answers its balance query with `null` (or without
     /// the account, or "catching up" at the tip) for a few seconds: `wallet balance` waits, and
     /// never reports that as a zero balance.
@@ -1810,7 +2104,8 @@ mod tests {
     }
 
     /// FR1: a payment the wallet built while zebrad's mempool was disabled stays in the wallet,
-    /// which sends it again: the error says not to repeat it, with a hint.
+    /// which sends it again: the error says not to repeat it, with a hint (an older wallet, which
+    /// does not name the transaction).
     #[test]
     fn a_payment_refused_by_a_disabled_mempool_is_not_repeated() {
         let e = kept_by_wallet(Error::new(
@@ -1818,10 +2113,9 @@ mod tests {
             "SendTransaction: Transaction commit failed:: mempool is disabled since synchronization is behind the chain tip",
         ));
         assert_eq!(e.code.exit_code(), 14);
-        assert!(
-            e.message.contains("don't repeat the payment"),
-            "{}",
-            e.message
+        assert_eq!(
+            e.message,
+            "SendTransaction: Transaction commit failed:: mempool is disabled since synchronization is behind the chain tip; the transaction was kept by the wallet, which hands it to the node again at the next block: do not repeat the payment"
         );
         let hint = e.hint.unwrap();
         assert!(
@@ -1829,7 +2123,8 @@ mod tests {
             "{hint}"
         );
         assert!(hint.contains("tcash wallet balance --json"), "{hint}");
-        // Other refusals and outcome-unknown errors are left as they are.
+        // Refusals before the wallet stored anything and outcome-unknown errors are left as
+        // they are.
         let other = kept_by_wallet(Error::new(ErrorCode::Rejected, "Insufficient balance"));
         assert_eq!(
             (other.message.as_str(), other.hint),
@@ -1840,12 +2135,91 @@ mod tests {
         assert!(t.hint.is_none());
     }
 
+    /// Audit S1: a payment the wallet built but refused to send (a post-build check failed) is
+    /// marked failed by the wallet and never sent: a plain refusal, left as the wallet says it,
+    /// never "kept by the wallet". Only if the wallet could not mark it failed is it kept.
+    #[test]
+    fn a_payment_the_wallet_refused_after_building_is_a_plain_refusal() {
+        let a = "ab".repeat(32);
+        let refused = format!(
+            "tcash-wallet z_sendmany: Internal error: the transaction's post-quantum transparent outputs differ from the requested payments; not sent: the wallet marked transaction(s) {a} failed and will never send them"
+        );
+        let e = kept_by_wallet(Error::new(ErrorCode::Rejected, refused.clone()));
+        assert_eq!(e.code, ErrorCode::Rejected);
+        assert_eq!(e.message, refused);
+        assert!(!e.message.contains("kept"), "{e}");
+        assert!(e.hint.is_none());
+        // The wallet could not mark it failed (a database error): it may still be sent, so it
+        // is kept, and not to be repeated.
+        let e = kept_by_wallet(Error::new(
+            ErrorCode::Rejected,
+            format!(
+                "tcash-wallet z_sendmany: refused; not sent now, but the wallet could not mark transaction(s) {a} (database is locked) failed: it may hand them to the node at a later block until they expire"
+            ),
+        ));
+        assert!(
+            e.message
+                .ends_with("the transaction was kept by the wallet, which hands it to the node again at the next block: do not repeat the payment"),
+            "{e}"
+        );
+        assert!(e.hint.is_some());
+    }
+
+    /// Audit T7: any broadcast failure after the wallet stored the payment (not only a disabled
+    /// mempool) says "kept by the wallet, do not repeat", with the txids the wallet names.
+    #[test]
+    fn any_failed_broadcast_of_a_stored_payment_is_kept_with_its_txid() {
+        let a = "ab".repeat(32);
+        let b = "0c".repeat(32);
+        let e = kept_by_wallet(Error::new(
+            ErrorCode::Rejected,
+            format!(
+                "tcash-wallet z_sendmany: SendTransaction: Transaction commit failed:: transaction did not pass consensus validation; kept by the wallet as {a}, {b} (the wallet hands its unmined transactions to the node again at each new block): do not repeat the payment"
+            ),
+        ));
+        assert_eq!(e.code, ErrorCode::Rejected);
+        assert_eq!(
+            e.message,
+            format!(
+                "tcash-wallet z_sendmany: SendTransaction: Transaction commit failed:: transaction did not pass consensus validation; the transaction was kept by the wallet as {a}, {b}, which hands it to the node again at the next block: do not repeat the payment"
+            )
+        );
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(
+                "check with tcash wallet operations --json and tcash wallet balance --json (a sent payment shows as a lower balance) instead of repeating it"
+            )
+        );
+        // The same from a disabled mempool: also the wait.
+        let e = kept_by_wallet(Error::new(
+            ErrorCode::Rejected,
+            format!(
+                "SendTransaction: Transaction commit failed:: mempool is disabled; kept by the wallet as {a} (the wallet ...): do not repeat the payment"
+            ),
+        ));
+        assert!(
+            e.message.contains(&format!("kept by the wallet as {a},")),
+            "{e}"
+        );
+        assert!(
+            e.hint
+                .unwrap()
+                .starts_with("the node is still finishing sync")
+        );
+    }
+
     #[test]
     fn a_lost_answer_says_the_payment_may_have_left() {
-        // The request may have reached the wallet: no invitation to retry.
-        for code in [ErrorCode::Timeout, ErrorCode::NotRunning] {
+        // The request may have reached the wallet: no invitation to retry. An I/O error or an
+        // unreadable answer (exit 1) is as unknown as a timeout (audit T7).
+        for code in [
+            ErrorCode::Timeout,
+            ErrorCode::NotRunning,
+            ErrorCode::Internal,
+        ] {
             let e = outcome_unknown(Error::new(code, "tcash-wallet RPC z_sendmany timed out"));
             assert_eq!(e.code, code);
+            assert!(e.message.contains("outcome unknown"), "{e}");
             assert!(e.message.contains("don't repeat it"), "{e}");
             assert!(
                 e.hint
@@ -2231,6 +2605,119 @@ mod tests {
         )
         .unwrap();
         assert!(decrypt_age(&other, &ct).is_err());
+    }
+
+    /// Audit T1: a restored wallet without accounts recovers account 0 from the chain's start;
+    /// a new one gets a new account; a wallet with an account gets nothing new.
+    #[test]
+    fn a_restored_wallet_recovers_its_account_from_the_chains_start() {
+        let none = json!([]);
+        let one = json!([{"account_uuid": "u1", "addresses": []}]);
+        assert_eq!(account_action(true, &none), AccountAction::Recover);
+        assert_eq!(account_action(false, &none), AccountAction::Create);
+        assert_eq!(account_action(true, &one), AccountAction::Use("u1".into()));
+        assert_eq!(account_action(false, &one), AccountAction::Use("u1".into()));
+        for n in [Network::Mainnet, Network::Testnet, Network::Regtest] {
+            assert_eq!(recovery_birthday(n), 1);
+        }
+        assert_eq!(
+            recover_params("zip32seedfp1x", 1),
+            json!([[{"name": "default", "seedfp": "zip32seedfp1x", "zip32_account_index": 0,
+                     "birthday_height": 1}]])
+        );
+    }
+
+    /// `ensure_account` against a wallet's RPC: which method makes the account, what is recorded,
+    /// and that a rerun after a run that died before recording the account makes no second one.
+    #[test]
+    fn the_account_is_recovered_once_and_recorded() {
+        let ok = |result: Value| json!({"jsonrpc": "2.0", "id": 1, "result": result});
+        let config = Config::new(Network::Regtest);
+        let run = |state: WalletState, answers: Vec<Value>| {
+            let d = tempfile::tempdir().unwrap();
+            let home = Home::at(d.path());
+            fs::create_dir_all(home.wallet_dir(Network::Regtest)).unwrap();
+            let (c, methods) = crate::rpc::mock_endpoint(d.path(), answers);
+            let uuid =
+                ensure_account_with(&home, &config, &c, state, Duration::ZERO, &mut || {}).unwrap();
+            let saved = WalletState::load(&home, Network::Regtest).unwrap();
+            let methods = methods.lock().unwrap().clone();
+            (uuid, saved, methods)
+        };
+        let restored = WalletState {
+            seed_fingerprint: Some("zip32seedfp1x".into()),
+            restored: true,
+            ..Default::default()
+        };
+
+        // Restored, no account: z_recoveraccounts, and the recovery is recorded.
+        let (uuid, saved, methods) = run(
+            restored.clone(),
+            vec![
+                ok(json!([])),
+                ok(
+                    json!({"accounts": [{"account_uuid": "r1", "seedfp": "zip32seedfp1x",
+                                        "zip32_account_index": 0}]}),
+                ),
+            ],
+        );
+        assert_eq!(uuid, "r1");
+        assert_eq!(methods, ["z_listaccounts", "z_recoveraccounts"]);
+        assert_eq!(saved.account_uuid.as_deref(), Some("r1"));
+        assert_eq!(saved.recovery_birthday, Some(1));
+        assert!(saved.recovering());
+
+        // New, no account: z_getnewaccount; nothing is recovering.
+        let (uuid, saved, methods) = run(
+            WalletState::default(),
+            vec![ok(json!([])), ok(json!({"account_uuid": "n1"}))],
+        );
+        assert_eq!(uuid, "n1");
+        assert_eq!(methods, ["z_listaccounts", "z_getnewaccount"]);
+        assert!(!saved.recovering() && saved.recovery_birthday.is_none());
+
+        // The run died after the wallet recovered the account and before tcash recorded it:
+        // the rerun takes the wallet's account and still reports the recovery.
+        let died = WalletState {
+            recovery_birthday: Some(1),
+            ..restored.clone()
+        };
+        let (uuid, saved, methods) = run(died, vec![ok(json!([{"account_uuid": "r1"}]))]);
+        assert_eq!(uuid, "r1");
+        assert_eq!(methods, ["z_listaccounts"]);
+        assert!(saved.recovering());
+
+        // A restored wallet that already has an account (e.g. one restored before T1): used as is.
+        let (uuid, saved, methods) = run(restored, vec![ok(json!([{"account_uuid": "t1"}]))]);
+        assert_eq!((uuid.as_str(), methods.len()), ("t1", 1));
+        assert!(!saved.recovering());
+    }
+
+    /// The recovery is over once the wallet has stayed caught up for RECOVERY_SETTLE (two PQ3 gap
+    /// checks); falling behind again starts the wait over. A new wallet never recovers.
+    #[test]
+    fn recovery_ends_after_the_wallet_stays_caught_up() {
+        let settle = RECOVERY_SETTLE.as_secs();
+        let mut s = WalletState {
+            recovery_birthday: Some(1),
+            ..Default::default()
+        };
+        assert!(s.recovering());
+        assert!(!s.observe_recovery(false, 100));
+        assert!(s.observe_recovery(true, 100));
+        assert_eq!(s.recovery_caught_up_at, Some(100));
+        assert!(!s.observe_recovery(true, 100 + settle - 1));
+        assert!(s.recovering());
+        // A PQ3 gap extension queued a rescan: behind again, so the wait starts over.
+        assert!(s.observe_recovery(false, 100 + settle - 1));
+        assert!(s.observe_recovery(true, 200));
+        assert!(s.observe_recovery(true, 200 + settle));
+        assert!(!s.recovering() && s.recovery_done_at == Some(200 + settle));
+        // Over for good: a later sync lag is ordinary syncing.
+        assert!(!s.observe_recovery(false, 500));
+        assert!(!s.recovering());
+        let mut new = WalletState::default();
+        assert!(!new.observe_recovery(true, 100) && !new.recovering());
     }
 
     #[test]

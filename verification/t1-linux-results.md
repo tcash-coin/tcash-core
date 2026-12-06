@@ -1,11 +1,11 @@
 # T1: seeder and miner checks on Linux x86-64 (2026-12-03)
 
-Task T1 from the team's Linux test-machine task list, run at `main` = `eea7f3837` on a maintainer's Linux machine:
-- AMD Ryzen 7 5700U (16 threads, AVX and AVX2), 14 GiB RAM;
-- Arch Linux (Omarchy), kernel 7.2.15-1-omarchy, GCC 16.2.1, Boost 1.92.0, fasm 1.73.35, libsodium 1.0.22;
+Run at `main` = `eea7f3837` on a Linux test machine:
+- Linux x86-64 with AVX and AVX2, Arch Linux;
+- GCC 16.2.1, Boost 1.92.0, fasm 1.73.35, libsodium 1.0.22;
 - `cargo` builds with the toolchains pinned in each crate.
 
-No GPU on this machine, so the optional CUDA build wasn't run.
+No GPU was available, so the optional CUDA build wasn't run.
 
 ## Results
 
@@ -47,7 +47,7 @@ the task; stderr went to separate logs.
 
 ## Deviations from the task's commands
 
-- `cmake --build … --parallel 6` instead of `$(nproc)` (16), to stay within this machine's memory.
+- `cmake --build … --parallel 6` instead of `$(nproc)`, to stay within the machine's memory.
 - nheqminer was built and run in `debian:13` (finding 1). The Arch attempt's full log is kept as
   `nheq-build-arch-boost192.log`.
 - The CUDA build was skipped (no GPU).

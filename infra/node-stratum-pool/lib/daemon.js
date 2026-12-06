@@ -1,4 +1,5 @@
 var http = require('http');
+var fs = require('fs');
 var cp = require('child_process');
 var events = require('events');
 
@@ -11,7 +12,31 @@ var async = require('async');
  * - 'port'    : port where the coin accepts rpc connections
  * - 'user'    : username of the coin for the rpc interface
  * - 'password': password for the rpc interface of the coin
+ * TCASH (CHANGES POOL-11, audit FC-33h, external review M13): or, instead of a password in the
+ * config, either of
+ * - 'passwordFile': a file holding the password for 'user' (zebrad's `rpc_user` +
+ *                   `rpc_password_file`; trailing newlines trimmed, as zebrad does)
+ * - 'cookieFile'  : zebrad's RPC cookie file (`<cookie_dir>/.cookie`, `__cookie__:<secret>`)
+ * Both are read for every request, so a cookie zebrad rewrites at its restart is picked up.
  **/
+
+// Returns 'user:password' for an instance, or throws if a credentials file can't be used.
+function rpcAuth(instance) {
+    if (instance.cookieFile) {
+        var cookie = fs.readFileSync(instance.cookieFile, 'utf8').replace(/[\r\n]+$/, '');
+        var colon = cookie.indexOf(':');
+        if (colon < 1 || colon === cookie.length - 1)
+            throw new Error('RPC cookie file ' + instance.cookieFile + ' is not user:password');
+        return cookie;
+    }
+    if (instance.passwordFile) {
+        var password = fs.readFileSync(instance.passwordFile, 'utf8').replace(/[\r\n]+$/, '');
+        if (!password)
+            throw new Error('RPC password file ' + instance.passwordFile + ' is empty');
+        return instance.user + ':' + password;
+    }
+    return instance.user + ':' + instance.password;
+}
 
 function DaemonInterface(daemons, logger) {
 
@@ -29,17 +54,25 @@ function DaemonInterface(daemons, logger) {
     })();
 
 
+    // TCASH (CHANGES POOL-2): a pool started before zebrad keeps trying until every daemon
+    // answers, instead of waiting for an 'online' event that never comes (stratum stayed closed).
+    this.onlineRetryInterval = 5000;
+
     function init() {
         isOnline(function (online) {
             if (online)
                 _this.emit('online');
+            else
+                setTimeout(init, _this.onlineRetryInterval);
         });
     }
 
     function isOnline(callback) {
         cmd('getpeerinfo', [], function (results) {
+            // TCASH (CHANGES POOL-2): upstream tested `results.error` (always undefined), so an
+            // unreachable daemon counted as online.
             var allOnline = results.every(function (result) {
-                return !results.error;
+                return !result.error;
             });
             callback(allOnline);
             if (!allOnline)
@@ -63,11 +96,22 @@ function DaemonInterface(daemons, logger) {
             callback(error, result, data);
         }
 
+        var auth;
+        try {
+            auth = rpcAuth(instance);
+        } catch (e) {
+            logger('error', 'Daemon instance ' + instance.index + ': ' + e.message);
+            setImmediate(function () {
+                finish({type: 'request error', message: e.message}, null);
+            });
+            return {abort: function () {}};
+        }
+
         var options = {
             hostname: (typeof(instance.host) === 'undefined' ? '127.0.0.1' : instance.host),
             port: instance.port,
             method: 'POST',
-            auth: instance.user + ':' + instance.password,
+            auth: auth,
             agent: agent,
             headers: {
                 'Content-Length': Buffer.byteLength(jsonData),

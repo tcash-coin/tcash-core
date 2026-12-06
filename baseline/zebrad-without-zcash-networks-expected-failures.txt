@@ -14,6 +14,8 @@ zebrad::zebrad-tests integration::database::new_state_format
 zebrad::zebrad-tests integration::database::restores_non_finalized_state_and_commits_new_blocks
 zebrad::zebrad-tests integration::database::update_state_format
 zebrad::zebrad-tests integration::database::zebra_state_conflict
+zebrad::zebrad-tests integration::network::disconnects_from_misbehaving_peers
+zebrad::zebrad-tests integration::network::live_mainnet_peer_handshake
 zebrad::zebrad-tests integration::network::synced_node_keeps_upstream_peer_connected
 zebrad::zebrad-tests integration::network::zebra_metrics_conflict
 zebrad::zebrad-tests integration::network::zebra_rpc_conflict
@@ -44,6 +46,8 @@ zebrad::zebrad-tests integration::rpc::rpc_endpoint_parallel_threads
 zebrad::zebrad-tests integration::rpc::rpc_endpoint_single_thread
 zebrad::zebrad-tests integration::rpc::rpc_endpoint_static_credentials
 zebrad::zebrad-tests integration::rpc::rpc_endpoint_static_credentials_require_password
+zebrad::zebrad-tests integration::sync::restart_stop_at_height
+zebrad::zebrad-tests integration::sync::sync_one_checkpoint_mainnet
 zebrad::zebrad-tests integration::tcash_e2e::address_index_rpcs_answer_other_chain_addresses_with_empty_results
 zebrad::zebrad-tests integration::tcash_e2e::tcash_and_zcash_regtest_nodes_are_isolated
 zebrad::zebrad-tests unit::cli::external_address

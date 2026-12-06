@@ -10,6 +10,9 @@
     "invalidAddress": "",
     "_comment_payouts": "Payouts are off at launch (testnet-blocker plan §6a, Q8): every block reward goes to the pool node's miner_address (a TCASH UA with an Ironwood receiver). Turning on payouts needs the tcash-wallet (Zallet) adapter and a reviewed change.",
 
+    "blockRetention": 1000,
+    "_comment_blockRetention": "With payouts off, Redis keeps only the newest N found blocks and their rounds (CHANGES POOL-8); 0 keeps all.",
+
     "walletInterval": 100000,
     "rewardRecipients": {},
 
@@ -43,8 +46,8 @@
     "poolId": "main",
 
     "daemons": [
-        {"host": "127.0.0.1", "port": 18532, "user": "unused", "password": "unused",
-         "_comment": "zebrad's [rpc] listen_addr (TCASH Testnet default port 18532), with enable_cookie_auth = false; keep it on localhost"}
+        {"host": "127.0.0.1", "port": 18532, "user": "pool", "passwordFile": "/etc/tcash-pool/rpc-password",
+         "_comment": "zebrad's [rpc] listen_addr (TCASH Testnet default port 18532), kept on localhost, with rpc_user = \"pool\" and rpc_password_file naming the same file (docs/tcash/pool.md; CHANGES POOL-11). Or \"cookieFile\": \"<zebrad cookie_dir>/.cookie\" when the pool runs as zebrad's user."}
     ],
 
     "p2p": {"enabled": false, "host": "127.0.0.1", "port": 18533, "disableTransactions": true},

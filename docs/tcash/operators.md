@@ -101,9 +101,25 @@ transparent, so amounts are public; an Ironwood unified address is the private o
 `tcpq` or legacy `Tm…`, can only be spent into Ironwood (P6); `tcash-wallet` support for spending `tcpq` coins is
 arriving (P36). See [mining.md](mining.md#miner-address).
 
-**Starting a new network:** start one miner alone first (it mines with no peers), add the relay nodes once it has
-~20 blocks, and start any further miner only after all nodes agree on the tip. Never start two miners without peers,
-or they mine competing chains. Testnet has no minimum-difficulty rule: if every miner stops, blocks stop.
+A miner with no live peers waits and mines nothing (CHANGES T10a, PLAN P61 (2)), so a miner that loses its relays
+stops instead of mining a fork of its own.
+
+**Starting a new network:** start one miner alone first, with `tcash_testnet_solo_bootstrap = true` under `[mining]`
+(it then mines with no peers; [mining.md](mining.md#mining-with-no-peers-tcash-testnet-only)). Add the relay nodes
+once it has ~20 blocks, and start any further miner only after all nodes agree on the tip. Set the opt-in only on that
+one bootstrap miner: never start two miners without peers, or they mine competing chains.
+
+**Checkpoints (TCASH Testnet):** each release ships a list of Testnet block hashes, generated from our own synced
+node at least 1,000 blocks below the tip. A new node follows only a chain through those blocks, and syncs them
+without re-running transaction checks (as Zebra does on Zcash). Keep `checkpoint_sync` at its default (`true`). A
+node whose saved state is on another chain stops at startup with "invalid block in state": delete its state directory
+and sync again. After a Testnet reset the list goes back to the genesis block alone (reset procedure in
+`zebra/zebra-utils/src/bin/tcash-genesis/INPUTS.md`), so the new chain can be mined from height 1.
+
+**Upgrading live miners:** zebrad refuses unknown config keys, so add `tcash_testnet_solo_bootstrap` to a miner's
+config only after that miner runs a zebrad with this change; an older zebrad won't start with it. Until a bootstrap
+miner is upgraded and given the key, it keeps the old behaviour (mines with no peers); once upgraded without the key,
+it waits for peers. Testnet has no minimum-difficulty rule: if every miner stops, blocks stop.
 
 ## 5. Peer-address hygiene
 
@@ -154,7 +170,7 @@ table inet filter {
 ```
 
 - **Miners:** drop the `18533` line entirely, and never allow 18533 from the private network either.
-- **Ports that must never be public:** 18532 (RPC), 8230 (indexer gRPC), 9999 (metrics), 9100 (node exporter),
+- **Ports that must never be public:** 18532 (RPC; 8532 on Mainnet), 18530 (indexer gRPC; 8530 on Mainnet), 9999 (metrics), 9100 (node exporter),
   8080 (health).
 - **Install the firewall before anything else listens:** at first boot (e.g. cloud-init vendor data), and open
   18533 on relay nodes only once they're set up.

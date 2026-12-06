@@ -187,7 +187,7 @@ pub(crate) async fn call(
     let (address, diversifier_index) = if let Some(diversifier_index) = diversifier_index {
         match wallet
             .get_address_for_index(account_id, diversifier_index, request)
-            .map_err(|e| map_sqlite_error(e, &account))?
+            .map_err(|e| map_address_error(wallet, e, &account))?
         {
             Some(address) => Ok((address, diversifier_index)),
             // zcash_client_sqlite only returns `Ok(None)` if the diversifier index is
@@ -200,7 +200,7 @@ pub(crate) async fn call(
     } else {
         wallet
             .get_next_available_address(account_id, request)
-            .map_err(|e| map_sqlite_error(e, &account))?
+            .map_err(|e| map_address_error(wallet, e, &account))?
             // This would be a race condition between this and account deletion.
             .ok_or(RpcErrorCode::InternalError.into())
     }?;
@@ -461,21 +461,85 @@ fn map_sqlite_error(e: SqliteClientError, account: &JsonValue) -> ErrorObjectOwn
         SqliteClientError::ReachedGapLimit(_, index) => LegacyCode::Wallet.with_message(format!(
             "Error: reached the transparent gap limit while attempting to generate a new address at index {index}.",
         )),
-        SqliteClientError::DiversifierIndexReuse(diversifier_index, _) => {
-            LegacyCode::Wallet.with_message(format!(
-                "Error: address at diversifier index {} was already generated with different receiver types.",
-                u128::from(diversifier_index),
-            ))
-        }
         _ => LegacyCode::Database.with_message(e.to_string()),
     }
+}
+
+/// As [`map_sqlite_error`], and a refusal to reuse a diversifier index names the address held
+/// there (as handed out, with its PQ3 receiver if it was given one) and its receiver types.
+fn map_address_error(
+    wallet: &DbConnection,
+    e: SqliteClientError,
+    account: &JsonValue,
+) -> ErrorObjectOwned {
+    match e {
+        SqliteClientError::DiversifierIndexReuse(diversifier_index, held) => {
+            let wallet_address = encode_unified_address(&held, wallet.params());
+            #[cfg(zallet_build = "wallet")]
+            let handed_out = wallet
+                .with_mut(|db| db.tcash_pq3_unified_address_encoding(&wallet_address))
+                .ok()
+                .flatten();
+            #[cfg(not(zallet_build = "wallet"))]
+            let handed_out: Option<String> = None;
+            let pq3 = handed_out.is_some();
+            LegacyCode::Wallet.with_message(index_reuse_message(
+                u128::from(diversifier_index),
+                &handed_out.unwrap_or(wallet_address),
+                &receiver_type_names(&held, pq3),
+            ))
+        }
+        e => map_sqlite_error(e, account),
+    }
+}
+
+/// The message of the refusal to give an address at a diversifier index with other receiver
+/// types than those it is held with.
+///
+/// TCASH (WR5): integrators match the text up to "receiver types." (code -4,
+/// `LegacyCode::Wallet`); it is kept as it was, and the held address and its receiver types
+/// follow it.
+fn index_reuse_message(diversifier_index: u128, held_address: &str, held_types: &[&str]) -> String {
+    format!(
+        "Error: address at diversifier index {diversifier_index} was already generated with \
+         different receiver types. It is held as {held_address} with receiver types {}; \
+         request it with those receiver types, or use another diversifier index.",
+        serde_json::to_string(held_types).expect("a list of strings serializes"),
+    )
+}
+
+/// The receiver type names (as `z_getaddressforaccount` takes them) of `ua`, and "pq3" if the
+/// address was handed out with a PQ3 receiver.
+pub(super) fn receiver_type_names(
+    ua: &zcash_keys::address::UnifiedAddress,
+    pq3: bool,
+) -> Vec<&'static str> {
+    let mut names = vec![];
+    if ua.has_orchard() {
+        names.push("orchard");
+    }
+    if ua.has_sapling() {
+        names.push("sapling");
+    }
+    match ua.transparent() {
+        Some(transparent::address::TransparentAddress::PublicKeyHash(_)) => names.push("p2pkh"),
+        Some(transparent::address::TransparentAddress::ScriptHash(_)) => names.push("p2sh"),
+        None => (),
+    }
+    if pq3 {
+        names.push("pq3");
+    }
+    names
 }
 
 #[cfg(all(test, zallet_build = "wallet"))]
 mod tests {
     use zcash_client_sqlite::tcash_pq3::Pq3ReceiverChoice;
 
-    use super::{check_pq3_choice, pq3_receiver_choice};
+    use zcash_keys::keys::{ReceiverRequirement::*, UnifiedAddressRequest, UnifiedSpendingKey};
+    use zcash_protocol::consensus::Network;
+
+    use super::{check_pq3_choice, index_reuse_message, pq3_receiver_choice, receiver_type_names};
 
     /// Review of audit FC-06: only a default address at a wallet-chosen index shares a PQ3
     /// receiver; explicit receivers get the next one; a caller-chosen index, with any receivers,
@@ -510,5 +574,52 @@ mod tests {
             refused.message()
         );
         assert!(check_pq3_choice(Pq3ReceiverChoice::SharedDefault, false).is_ok());
+    }
+
+    /// WR5: the refusal to reuse a diversifier index keeps the text integrators match (code -4)
+    /// and then names the address held and its receiver types, as a list to request it with.
+    #[test]
+    fn index_reuse_message_names_the_held_address() {
+        let message = index_reuse_message(7, "utest1held", &["orchard", "p2pkh", "pq3"]);
+        assert_eq!(
+            message,
+            "Error: address at diversifier index 7 was already generated with different \
+             receiver types. It is held as utest1held with receiver types \
+             [\"orchard\",\"p2pkh\",\"pq3\"]; request it with those receiver types, or use \
+             another diversifier index."
+        );
+        assert!(message.contains("already generated with different receiver types"));
+    }
+
+    /// The receiver types of a held address, as `z_getaddressforaccount` takes them.
+    #[test]
+    fn held_receiver_types_are_named_as_requested() {
+        const SEED: [u8; 32] = [7; 32];
+        let ufvk =
+            UnifiedSpendingKey::from_seed(&Network::MainNetwork, &SEED, zip32::AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key();
+        let index = zip32::DiversifierIndex::from(1_000u32);
+        let orchard_p2pkh = ufvk
+            .address(
+                index,
+                UnifiedAddressRequest::unsafe_custom(Require, Omit, Require),
+            )
+            .unwrap();
+        assert_eq!(
+            receiver_type_names(&orchard_p2pkh, false),
+            ["orchard", "p2pkh"]
+        );
+        assert_eq!(
+            receiver_type_names(&orchard_p2pkh, true),
+            ["orchard", "p2pkh", "pq3"]
+        );
+        let orchard = ufvk
+            .address(
+                index,
+                UnifiedAddressRequest::unsafe_custom(Require, Omit, Omit),
+            )
+            .unwrap();
+        assert_eq!(receiver_type_names(&orchard, true), ["orchard", "pq3"]);
     }
 }

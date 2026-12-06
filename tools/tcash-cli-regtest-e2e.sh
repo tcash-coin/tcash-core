@@ -13,6 +13,8 @@
 #   -> mine start --to-pq3 -> PQ3 coinbase matures -> wallet shield -> status -> doctor
 #   -> wallet backup --to-file (named until deleted) -> wallet backup --confirm (--yes is not
 #   enough; --backup-confirmed) -> [pool mining] -> mine stop -> node stop -> init again refuses
+#   -> restore (audit T1): the phrase in a fresh TCASH_HOME over a copy of the chain, interrupted
+#   twice (a wallet restart; tcash dying before it records the account), finds the same balance
 #
 # It checks each command's JSON (schema tcash.cli/1, cli/SCHEMA.md) and exit code, the exact
 # commands in next_steps and hints, that the Ironwood coinbase reaches the wallet and is immature
@@ -361,6 +363,8 @@ check '.data.db_backup | test("wallet-regtest-[0-9]+\\.db$")'
 [ -s "$(jq -r .data.db_backup <<<"$OUT")" ] || fail "empty database backup"
 t 0 doctor
 check '[.data.checks[] | select(.id == "wallet_backup")][0] | .status == "warn" and (.fix | startswith("once it is written on paper, delete it: rm "))'
+# Kept for the restore at the end (audit T1).
+cp "$PHRASE" "$WORK/phrase-kept.txt"
 rm "$PHRASE"
 t 0 wallet backup
 check '.data.phrase_files_left == [] and .warnings == []'
@@ -488,6 +492,10 @@ fi
 
 # ------------------------------------------------------------------------------------------------
 step "mine stop and node stop, idempotent; nothing left running"
+# The balance the restore must find (audit T1): every payment mined first (none left in the
+# mempool), then no more blocks.
+for _ in $(seq 300); do [ "$(zebra getrawmempool '[]')" = "[]" ] && break; sleep 1; done
+[ "$(zebra getrawmempool '[]')" = "[]" ] || fail "transactions still unmined: $(zebra getrawmempool '[]')"
 NODE_PID=$("$TCASH" node status --json </dev/null | jq .data.process.pid)
 WALLET_PID=$("$TCASH" node status --json </dev/null | jq .data.wallet.pid)
 t 0 mine stop
@@ -499,6 +507,13 @@ t 0 node status
 check '.data.wallet.running and .data.wallet.pid == '"$WALLET_PID"
 t 0 mine stop
 check '(.data.node_restarted | not) and (.data.node.changed | not) and .data.node_restart_reason == null'
+t 0 status --wait synced --timeout 300
+t 0 wallet balance
+check '.data.synced and (.data.recovering | not) and .data.pools.pq3 != null'
+A_BALANCE=$(jq -c '.data | {spendable_zat, pending_zat, immature_coinbase_zat, pools}' <<<"$OUT")
+A_HEIGHT=$(jq .data.node_height <<<"$OUT")
+A_FP=$(jq -r .seed_fingerprint "$TCASH_HOME/wallet/regtest/state.json")
+echo "wallet A at $A_HEIGHT: $A_BALANCE"
 t 0 node stop
 check '.data.node == "graceful" and .data.wallet == "graceful"'
 t 0 node stop
@@ -517,6 +532,59 @@ t 4 init --network regtest --yes
 check '.error.code == "already_exists" and .error.hint == "nothing was changed; to see what is there, run: tcash status --json"'
 t 4 init --network testnet --yes
 [ "$(sum)" = "$BEFORE" ] || fail "init changed the config or the wallet"
+
+# ------------------------------------------------------------------------------------------------
+step "restore (audit T1): the phrase in a fresh home over the same chain finds the whole balance"
+A_HOME=$TCASH_HOME
+export TCASH_HOME=$WORK/home-restored
+t 0 install "${DIRS[@]}"
+t 0 init --network regtest --restore --phrase-file "$WORK/phrase-kept.txt"
+check '.data.wallet.state == "created" and .data.wallet.restored and (.data.wallet.backup_required | not)'
+check '.data.wallet.seed_fingerprint == "'"$A_FP"'"'
+# The same chain: a copy of A's node state (A is stopped; Regtest has no peers to sync from).
+rm -rf "$TCASH_HOME/node/regtest/state"
+cp -R "$A_HOME/node/regtest/state" "$TCASH_HOME/node/regtest/state"
+t 0 node start
+check '.data.node.running and .data.wallet.running'
+# Read-only: no account yet, so nothing is recovering and there is no balance. Waiting for the
+# wallet to see the tip first makes the next step use z_recoveraccounts (on a Regtest chain the
+# wallet hasn't seen yet, tcash makes the account offline, also from the chain's start).
+t 0 status --wait synced --timeout 300
+check '.data.wallet.balance == null and .data.sync.wallet_recovering == false'
+# The first command that needs the account recovers it from the chain's start.
+t 0 wallet balance
+check '.data.recovering and (.data.synced | not)'
+check '.warnings[0] | contains("recovering the restored wallet") and contains("tcash status --wait synced --timeout 3600")'
+STATE=$TCASH_HOME/wallet/regtest/state.json
+ACCOUNT=$(jq -r .account_uuid "$STATE")
+[ "$(jq -r .recovery_birthday "$STATE")" = 1 ] || fail "no recovery recorded: $(cat "$STATE")"
+accounts() { wallet_rpc z_listaccounts '[false]' | jq -c '[.[].account_uuid]'; }
+[ "$(accounts)" = "[\"$ACCOUNT\"]" ] || fail "accounts after the recovery: $(accounts)"
+t 0 status
+check '.data.sync.wallet_recovering == true and (.data.sync.synced | not)'
+# Interrupted: the wallet restarts mid-recovery (it goes on scanning) ...
+t 0 node stop
+t 0 node start
+# ... and tcash dies after the wallet made the account but before recording it: the rerun must
+# take the wallet's account, not recover a second one.
+jq 'del(.account_uuid)' "$STATE" >"$WORK/state.json"
+cp "$WORK/state.json" "$STATE"
+t 0 wallet balance
+check '.data.recovering or .data.synced'
+[ "$(accounts)" = "[\"$ACCOUNT\"]" ] || fail "a second account was made: $(accounts)"
+[ "$(jq -r .account_uuid "$STATE")" = "$ACCOUNT" ] || fail "the account was not recorded again"
+t 0 status --wait synced --timeout 900
+check '.data.sync.synced and .data.sync.wallet_recovering == false'
+t 0 wallet balance
+check '.data.synced and (.data.recovering | not) and .data.node_height == '"$A_HEIGHT"
+B_BALANCE=$(jq -c '.data | {spendable_zat, pending_zat, immature_coinbase_zat, pools}' <<<"$OUT")
+echo "restored wallet: $B_BALANCE"
+[ "$B_BALANCE" = "$A_BALANCE" ] || fail "the restored balance differs: $B_BALANCE; wallet A had $A_BALANCE"
+check '.data.pools.pq3 != null and .data.pools.ironwood.spendable_zat > 0'
+# Over for good: a later restart's catching up is ordinary syncing.
+[ "$(jq -r '.recovery_done_at | type' "$STATE")" = number ] || fail "the recovery is not marked done: $(cat "$STATE")"
+t 0 node stop
+if pgrep -f "$TCASH_HOME" >/dev/null; then fail "processes still running: $(pgrep -fl "$TCASH_HOME")"; fi
 
 # Reached only when every step above ran (see cleanup).
 COMPLETED=1

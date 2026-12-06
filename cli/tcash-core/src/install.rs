@@ -747,11 +747,10 @@ pub fn install_hint() -> String {
     }
 }
 
-/// Whether a release can be verified: a release key is built in or listed in `config.toml`.
-/// Until the TCASH release key exists (PLAN P32), release installs fail and only `--from-dir`
-/// installs.
+/// Whether a release can be verified: a release key is trusted ([`release_keys`]). Until the
+/// TCASH release key exists (PLAN P32), release installs fail and only `--from-dir` installs.
 pub fn release_key_known(config: &Config) -> bool {
-    !names::RELEASE_PUBLIC_KEYS.is_empty() || !config.release.trusted_public_keys.is_empty()
+    !release_keys(config).is_empty()
 }
 
 /// What a release install asks for, and what it must not go below.
@@ -991,7 +990,7 @@ fn fetch_release(
         archive_sha256: sha,
         public_key,
         trusted_comment,
-    } = fetch_signed_release(&download_agent(), &keys, &base, prefix)?;
+    } = fetch_signed_release(&download_agent()?, &keys, &base, prefix)?;
     if let Some(w) = want
         && w != version
     {
@@ -1056,13 +1055,35 @@ fn fetch_release(
     ))
 }
 
-/// The trusted release keys: built in ([`names::RELEASE_PUBLIC_KEYS`]), from `config.toml`, and
-/// in tests [`test_release_key`].
+/// The trusted release keys: built in ([`names::RELEASE_PUBLIC_KEYS`]), set in code by a program
+/// linking this library (`release.library_public_keys`, never from a file), and only in builds
+/// with the `test-release-keys` feature `config.toml`'s `release.trusted_public_keys`
+/// ([`CONFIG_KEYS_TRUSTED`]) and [`test_release_key`].
 pub fn release_keys(config: &Config) -> Vec<String> {
+    release_keys_with(config, CONFIG_KEYS_TRUSTED)
+}
+
+/// Whether this build trusts `config.toml`'s `release.trusted_public_keys`: only with the
+/// tests-only `test-release-keys` feature, which no release build enables, and in this crate's
+/// own unit tests (audit T6). As for
+/// the environment's test key (INST13), anything an agent can be instructed to do (edit
+/// `~/.tcash/config.toml`, set a variable, add a flag) must not change which keys a shipped
+/// `tcash` trusts: a page telling an agent to add a key and a release URL would otherwise get
+/// attacker-signed binaries installed and reported as verified.
+pub const CONFIG_KEYS_TRUSTED: bool = cfg!(any(test, feature = "test-release-keys"));
+
+/// [`release_keys`], trusting `config.toml`'s keys when `config_keys` is set.
+fn release_keys_with(config: &Config, config_keys: bool) -> Vec<String> {
+    let from_config: &[String] = if config_keys {
+        &config.release.trusted_public_keys
+    } else {
+        &[]
+    };
     names::RELEASE_PUBLIC_KEYS
         .iter()
         .map(|k| k.to_string())
-        .chain(config.release.trusted_public_keys.iter().cloned())
+        .chain(config.release.library_public_keys.iter().cloned())
+        .chain(from_config.iter().cloned())
         .chain(test_release_key())
         .collect()
 }
@@ -1322,21 +1343,86 @@ fn is_remote(url: &str) -> bool {
 
 /// The download agent: HTTPS only, redirects included (a redirect to `http://` fails), and time
 /// limits, so that a stalled server can't hold the data directory's lock for ever (audit FC-31
-/// (d)): 30 s to connect, 60 s for the answer to start, 30 minutes for a whole file.
-fn download_agent() -> ureq::Agent {
-    download_config().build().into()
+/// (d)): 30 s to connect, 60 s for the answer to start, 30 minutes for a whole file. Through the
+/// environment's proxy, or an error ([`download_config`]).
+fn download_agent() -> Result<ureq::Agent> {
+    Ok(download_config()?.build().into())
 }
 
-/// [`download_agent`]'s settings (the tests add a TLS setting for their own server). Like every
-/// ureq agent, it uses the proxy named by `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` (and
-/// `NO_PROXY`), if set.
-pub(crate) fn download_config() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+/// The environment variables naming a proxy, in the order ureq reads them: the first one set
+/// (and not empty) is the proxy.
+pub const PROXY_ENV: &[&str] = &[
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
+
+/// [`download_agent`]'s settings (the tests add a TLS setting for their own server; the update
+/// check a shorter time limit), with the proxy from the environment ([`proxy_from`]): a malformed
+/// one is an error, never a direct connection (audit T3).
+pub(crate) fn download_config() -> Result<ureq::config::ConfigBuilder<ureq::typestate::AgentScope>>
+{
+    download_config_with(|k| std::env::var(k).ok())
+}
+
+/// [`download_config`], reading the environment through `var`.
+pub(crate) fn download_config_with(
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<ureq::config::ConfigBuilder<ureq::typestate::AgentScope>> {
     use std::time::Duration;
-    ureq::Agent::config_builder()
+    Ok(ureq::Agent::config_builder()
         .https_only(true)
+        .proxy(proxy_from(var)?)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
-        .timeout_recv_body(Some(Duration::from_secs(30 * 60)))
+        .timeout_recv_body(Some(Duration::from_secs(30 * 60))))
+}
+
+/// The proxy for downloads and the update check (audit T3, external MD-01): the first variable
+/// of [`PROXY_ENV`] that is set and not empty, with the hosts in `NO_PROXY` (or `no_proxy`)
+/// reached directly; `None` when none is set. Set explicitly rather than left to ureq, which
+/// skips a malformed variable and then connects directly: here a malformed or unsupported proxy
+/// (`socks5://`, `socks5h://`, `socks4://`, `socks4a://`, `http://` and `https://` are supported,
+/// SOCKS through ureq's `socks-proxy` feature) is a usage error, and a proxy that is set but
+/// unreachable makes the connection fail. Never a direct connection when a proxy is set.
+pub fn proxy_from(var: impl Fn(&str) -> Option<String>) -> Result<Option<ureq::Proxy>> {
+    let Some((name, value)) = PROXY_ENV
+        .iter()
+        .find_map(|k| var(k).filter(|v| !v.trim().is_empty()).map(|v| (*k, v)))
+    else {
+        return Ok(None);
+    };
+    let bad = |e: ureq::Error| {
+        Error::new(
+            ErrorCode::Usage,
+            format!("the proxy in {name} can't be used ({e}); nothing was downloaded"),
+        )
+        .hint(format!(
+            "fix {name} (e.g. socks5h://127.0.0.1:9050 for Tor), or unset it to connect directly"
+        ))
+    };
+    let parsed = ureq::Proxy::new(value.trim()).map_err(bad)?;
+    let no_proxy = ["NO_PROXY", "no_proxy"].iter().find_map(|k| var(k));
+    let Some(no_proxy) = no_proxy else {
+        return Ok(Some(parsed));
+    };
+    let mut b = ureq::Proxy::builder(parsed.protocol())
+        .host(parsed.host())
+        .port(parsed.port())
+        .resolve_target(parsed.resolve_target());
+    if let Some(u) = parsed.username() {
+        b = b.username(u);
+    }
+    if let Some(p) = parsed.password() {
+        b = b.password(p);
+    }
+    for expr in no_proxy.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        b = b.no_proxy(expr);
+    }
+    b.build().map(Some).map_err(bad)
 }
 
 fn local_path(url: &str) -> PathBuf {
@@ -1344,7 +1430,7 @@ fn local_path(url: &str) -> PathBuf {
 }
 
 fn open_url(url: &str) -> Result<Box<dyn Read>> {
-    open_url_with(&download_agent(), url)
+    open_url_with(&download_agent()?, url)
 }
 
 fn open_url_with(agent: &ureq::Agent, url: &str) -> Result<Box<dyn Read>> {
@@ -1468,7 +1554,7 @@ pub(crate) mod tests {
         let home = Home::at(d.path().join("home"));
         let mut config = Config::new(Network::Regtest);
         if let Some(k) = key {
-            config.release.trusted_public_keys = vec![k.into()];
+            config.release.library_public_keys = vec![k.into()];
         }
         (d, home, config)
     }
@@ -1554,7 +1640,7 @@ pub(crate) mod tests {
         assert!(r.changed && r.signature_verified, "{r:?}");
         assert_eq!(r.release_version.as_deref(), Some("v0.0.1-test"));
         let signed = fetch_signed_release(
-            &download_agent(),
+            &download_agent().unwrap(),
             &[pk],
             &url,
             names::RELEASE_ARCHIVE_PREFIX,
@@ -1565,6 +1651,35 @@ pub(crate) mod tests {
             signed.archive,
             format!("tcash-v0.0.1-test-{}.tar.gz", platform())
         );
+    }
+
+    /// Audit T6: `config.toml`'s `release.trusted_public_keys` is trusted only by a build with the
+    /// `test-release-keys` feature (as INST13 for the environment); keys set in code by the
+    /// library's user always are.
+    #[test]
+    fn config_keys_are_trusted_only_by_test_builds() {
+        let mut c = Config::new(Network::Testnet);
+        c.release.trusted_public_keys = vec!["RWQconfig".into()];
+        c.release.library_public_keys = vec!["RWQcode".into()];
+        let built_in: Vec<String> = names::RELEASE_PUBLIC_KEYS
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let with = |extra: &[&str]| -> Vec<String> {
+            built_in
+                .iter()
+                .cloned()
+                .chain(extra.iter().map(|k| k.to_string()))
+                .chain(test_release_key())
+                .collect()
+        };
+        assert_eq!(release_keys_with(&c, false), with(&["RWQcode"]));
+        assert_eq!(release_keys_with(&c, true), with(&["RWQcode", "RWQconfig"]));
+        // This crate's unit tests trust them (the update check reads its keys from
+        // `config.toml`); a release build doesn't: the `tcash` binary test
+        // `keys_added_to_the_config_are_ignored_by_a_release_build` checks that end to end.
+        const { assert!(CONFIG_KEYS_TRUSTED) };
+        assert!(release_keys(&c).contains(&"RWQconfig".to_string()));
     }
 
     /// The test key is read only with `TCASH_INSTALL_TEST=1` (review of INST2, item 2), and only
@@ -1800,7 +1915,8 @@ pub(crate) mod tests {
                 let _ = s.flush();
             }
         });
-        let agent: ureq::Agent = download_config()
+        let agent: ureq::Agent = download_config_with(|_| None)
+            .unwrap()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .disable_verification(true)
@@ -1826,6 +1942,116 @@ pub(crate) mod tests {
             plain.accept(),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
         ));
+    }
+
+    /// Audit T3 (external MD-01): a proxy set in the environment is used for downloads, or the
+    /// download fails: never a direct connection. A SOCKS proxy (ureq's `socks-proxy` feature)
+    /// gets the connection; one that is set but unreachable, of any kind, fails the download and
+    /// the release host sees nothing.
+    #[test]
+    fn a_set_proxy_is_used_or_the_download_fails() {
+        use std::net::TcpListener;
+        let release_host = TcpListener::bind("127.0.0.1:0").unwrap();
+        release_host.set_nonblocking(true).unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}/SHA256SUMS",
+            release_host.local_addr().unwrap().port()
+        );
+        let agent = |name: &'static str, proxy: String| -> ureq::Agent {
+            download_config_with(move |k| (k == name).then(|| proxy.clone()))
+                .unwrap()
+                .build()
+                .into()
+        };
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        for (name, proxy) in [
+            ("ALL_PROXY", format!("socks5h://127.0.0.1:{dead_port}")),
+            ("all_proxy", format!("socks5://127.0.0.1:{dead_port}")),
+            ("HTTPS_PROXY", format!("socks4a://127.0.0.1:{dead_port}")),
+            ("https_proxy", format!("http://127.0.0.1:{dead_port}")),
+            ("HTTP_PROXY", format!("127.0.0.1:{dead_port}")),
+        ] {
+            let e = open_url_with(&agent(name, proxy.clone()), &url)
+                .err()
+                .unwrap_or_else(|| panic!("{name}={proxy} connected"));
+            assert_eq!(e.code, ErrorCode::Network, "{name}={proxy}: {e}");
+        }
+        // A SOCKS proxy that answers gets the connection (SOCKS5's first byte is 5), not the
+        // release host.
+        let socks = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_port = socks.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (mut s, _) = socks.accept().unwrap();
+            let mut first = [0u8; 1];
+            s.read_exact(&mut first).unwrap();
+            first[0]
+        });
+        let e = open_url_with(
+            &agent("ALL_PROXY", format!("socks5h://127.0.0.1:{socks_port}")),
+            &url,
+        )
+        .err()
+        .expect("the fake proxy never completes the handshake");
+        assert_eq!(e.code, ErrorCode::Network);
+        assert_eq!(seen.join().unwrap(), 5);
+        assert!(matches!(
+            release_host.accept(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    /// Audit T3: a proxy variable that is set but can't be used is an error (exit 2) naming the
+    /// variable, where ureq alone would skip it and connect directly; empty or unset means no
+    /// proxy; `NO_PROXY` hosts are reached directly.
+    #[test]
+    fn a_malformed_proxy_fails_closed() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        for value in [
+            "ftp://127.0.0.1:21",
+            "socks5://",
+            "http://[::1",
+            "socks6://h:1",
+        ] {
+            let pairs: &'static [(&'static str, &'static str)] =
+                Box::leak(Box::new([("HTTPS_PROXY", value)]));
+            let e = proxy_from(env(pairs))
+                .err()
+                .unwrap_or_else(|| panic!("{value}"));
+            assert_eq!(e.code, ErrorCode::Usage, "{value}: {e}");
+            assert!(e.message.contains("HTTPS_PROXY"), "{e}");
+            assert!(download_config_with(env(pairs)).is_err(), "{value}");
+        }
+        // A malformed first variable is not skipped for a later one.
+        assert!(
+            proxy_from(env(&[
+                ("ALL_PROXY", "ftp://x:1"),
+                ("HTTP_PROXY", "http://127.0.0.1:3128")
+            ]))
+            .is_err()
+        );
+        assert!(proxy_from(env(&[])).unwrap().is_none());
+        assert!(proxy_from(env(&[("ALL_PROXY", " ")])).unwrap().is_none());
+        let p = proxy_from(env(&[
+            ("all_proxy", "socks5h://user:pw@127.0.0.1:9050"),
+            ("NO_PROXY", "localhost, .example.com"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.protocol(), ureq::ProxyProtocol::Socks5h);
+        assert_eq!((p.host(), p.port()), ("127.0.0.1", 9050));
+        assert_eq!((p.username(), p.password()), (Some("user"), Some("pw")));
+        let uri = |u: &str| u.parse::<ureq::http::Uri>().unwrap();
+        assert!(p.is_no_proxy(&uri("https://a.example.com/")));
+        assert!(!p.is_no_proxy(&uri("https://github.com/")));
     }
 
     #[test]

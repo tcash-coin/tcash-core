@@ -15,6 +15,7 @@ var Stratum = require('stratum-pool');
 var util = require('stratum-pool/lib/util.js');
 
 var api = require('./api.js');
+var websiteSecurity = require('./websiteSecurity.js');
 
 var CreateRedisClient = require('./createRedisClient.js');
 
@@ -216,7 +217,12 @@ module.exports = function(logger){
         });
 
     };
-    buildKeyScriptPage();
+    // TCASH (CHANGES POOL-10, audit FC-33d): upstream asked the daemon for `dumpprivkey` of the
+    // pool address at every start (zebrad has no wallet RPCs; a daemon that did would hand its
+    // private key to the website process) to serve a Bitcoin-style browser key generator. Off
+    // unless `website.keyGenerator` is true.
+    if (websiteConfig.keyGenerator === true)
+        buildKeyScriptPage();
 
     var getPage = function(pageId){
         if (pageId in pageProcessed){
@@ -225,18 +231,18 @@ module.exports = function(logger){
         }
     };
 
+    // TCASH (CHANGES POOL-7, audit FC-22): the address is validated, and the page is rendered
+    // for this request only (see websiteSecurity.renderMinerPage).
     var minerpage = function(req, res, next){
-        var address = req.params.address || null;
-        if (address != null) {
-			address = address.split(".")[0];
-            portalStats.getBalanceByAddress(address, function(){
-                processTemplates();
-		res.header('Content-Type', 'text/html');
-                res.end(indexesProcessed['miner_stats']);
-            });
-        }
-        else
-            next();
+        var address = websiteSecurity.minerAddress(req.params.address);
+        if (address === null || !pageTemplates.miner_stats || !pageTemplates.index)
+            return next();
+        portalStats.getBalanceByAddress(address, function(balances){
+            res.header('Content-Type', 'text/html');
+            res.end(websiteSecurity.renderMinerPage(pageTemplates,
+                {stats: portalStats.stats, poolConfigs: poolConfigs, portalConfig: portalConfig},
+                address, balances && balances.balances));
+        });
     };
 
     var payout = function(req, res, next){
@@ -285,6 +291,7 @@ module.exports = function(logger){
 
 
     var app = express();
+    app.use(websiteSecurity.securityHeaders);
 
 
     app.use(bodyParser.json());
@@ -299,6 +306,7 @@ module.exports = function(logger){
     });
 
     app.get('/key.html', function(req, res, next){
+        if (websiteConfig.keyGenerator !== true) return next();
         res.end(keyScriptProcessed);
     });
 
@@ -318,7 +326,11 @@ module.exports = function(logger){
         if (portalConfig.website
             && portalConfig.website.adminCenter
             && portalConfig.website.adminCenter.enabled){
-            if (portalConfig.website.adminCenter.password === req.body.password)
+            // TCASH (CHANGES POOL-10, audit FC-33e): an empty, default or short admin password
+            // never unlocks the admin API.
+            var adminPassword = portalConfig.website.adminCenter.password;
+            if (typeof adminPassword === 'string' && adminPassword.length >= 12 &&
+                adminPassword !== 'password' && adminPassword === req.body.password)
                 portalApi.handleAdminApiRequest(req, res, next);
             else
                 res.send(401, JSON.stringify({error: 'Incorrect Password'}));

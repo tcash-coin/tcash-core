@@ -62,6 +62,54 @@ pub struct NodeConfig {
     pub external_addr: Option<String>,
 }
 
+/// A local port's setting in `config.toml` (CLI UX1-4: named in the port-conflict snippet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortSetting {
+    /// `[node] rpc_port`.
+    NodeRpc,
+    /// `[node] indexer_port`.
+    NodeIndexer,
+    /// `[node] p2p_port`.
+    NodeP2p,
+    /// `[wallet] rpc_port`.
+    WalletRpc,
+}
+
+impl PortSetting {
+    /// Its table in `config.toml`.
+    pub fn table(self) -> &'static str {
+        match self {
+            PortSetting::NodeRpc | PortSetting::NodeIndexer | PortSetting::NodeP2p => "node",
+            PortSetting::WalletRpc => "wallet",
+        }
+    }
+
+    /// Its key in that table.
+    pub fn key(self) -> &'static str {
+        match self {
+            PortSetting::NodeRpc | PortSetting::WalletRpc => "rpc_port",
+            PortSetting::NodeIndexer => "indexer_port",
+            PortSetting::NodeP2p => "p2p_port",
+        }
+    }
+
+    /// What it is, for people.
+    pub fn label(self) -> &'static str {
+        match self {
+            PortSetting::NodeRpc => "RPC",
+            PortSetting::NodeIndexer => "indexer",
+            PortSetting::NodeP2p => "P2P",
+            PortSetting::WalletRpc => "wallet RPC",
+        }
+    }
+}
+
+/// Whether a local port can be listened on now (another program doesn't hold it): the test
+/// `node start`, `wallet` start and `doctor` use.
+pub fn port_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
 /// The wallet's settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,10 +189,17 @@ pub struct ReleaseConfig {
     /// The release directory URL (`https://`, `file://` or a path; never `http://`: FC-15),
     /// holding `SHA256SUMS`, `SHA256SUMS.minisig` and the archives. Unset: [`crate::names::DEFAULT_RELEASE_URL`].
     pub url: Option<String>,
-    /// Extra trusted minisign public keys, besides those built in. For testing and for private
-    /// builds: anyone who can edit this file can make `tcash install` trust their binaries.
+    /// Extra trusted minisign public keys, besides those built in. **Trusted only by a `tcash`
+    /// built with the tests-only `test-release-keys` feature** (audit T6, as INST13 for the
+    /// environment): anyone (or any agent) who can edit this file could otherwise make `tcash
+    /// install` trust their binaries. A release build ignores the list and `doctor` warns.
     #[serde(default)]
     pub trusted_public_keys: Vec<String>,
+    /// Extra trusted keys set in code by a program linking this library (its tests), never read
+    /// from `config.toml`, the environment or a command-line flag, so no instruction to an agent
+    /// can add one. Empty in `tcash`.
+    #[serde(skip)]
+    pub library_public_keys: Vec<String>,
 }
 
 impl Config {
@@ -169,6 +224,71 @@ impl Config {
             rpc: self.node.rpc_port.unwrap_or(d.rpc),
             indexer: self.node.indexer_port.unwrap_or(d.indexer),
             wallet_rpc: self.wallet.rpc_port.unwrap_or(d.wallet_rpc),
+        }
+    }
+
+    /// Every local port, with its `config.toml` setting and its effective value.
+    pub fn port_settings(&self) -> [(PortSetting, u16); 4] {
+        let p = self.ports();
+        [
+            (PortSetting::NodeRpc, p.rpc),
+            (PortSetting::NodeIndexer, p.indexer),
+            (PortSetting::NodeP2p, p.p2p),
+            (PortSetting::WalletRpc, p.wallet_rpc),
+        ]
+    }
+
+    /// The settings among `settings` whose port another program holds now ([`port_free`]).
+    pub fn busy_ports(&self, settings: &[PortSetting]) -> Vec<(PortSetting, u16)> {
+        self.port_settings()
+            .into_iter()
+            .filter(|(s, port)| settings.contains(s) && !port_free(*port))
+            .collect()
+    }
+
+    /// A `config.toml` snippet that moves each of `busy` to a free port (CLI UX1-4): the real
+    /// tables and keys (`[node]` `rpc_port`, `indexer_port`, `p2p_port`; `[wallet]` `rpc_port`),
+    /// each with the first port above the busy one, within 1,000, that `is_free` accepts and no
+    /// other setting uses. `None` when `busy` is empty or no free port was found.
+    pub fn free_ports_snippet(
+        &self,
+        busy: &[(PortSetting, u16)],
+        is_free: impl Fn(u16) -> bool,
+    ) -> Option<String> {
+        if busy.is_empty() {
+            return None;
+        }
+        let mut taken: Vec<u16> = self.port_settings().iter().map(|(_, p)| *p).collect();
+        let mut chosen: Vec<(PortSetting, u16)> = vec![];
+        for (s, port) in busy {
+            let free = (1..=1000u16)
+                .filter_map(|k| port.checked_add(k))
+                .find(|p| !taken.contains(p) && is_free(*p))?;
+            taken.push(free);
+            chosen.push((*s, free));
+        }
+        let mut out = vec![];
+        for table in ["node", "wallet"] {
+            let lines: Vec<String> = chosen
+                .iter()
+                .filter(|(s, _)| s.table() == table)
+                .map(|(s, p)| format!("{} = {p}", s.key()))
+                .collect();
+            if !lines.is_empty() {
+                out.push(format!("[{table}]\n{}", lines.join("\n")));
+            }
+        }
+        Some(out.join("\n"))
+    }
+
+    /// What to do about `busy` ports, for an error's hint or `doctor`'s `fix`: stop the other
+    /// program, or paste the [`Config::free_ports_snippet`] (probed now) into `config_file`.
+    pub fn busy_ports_fix(&self, busy: &[(PortSetting, u16)], config_file: &str) -> String {
+        match self.free_ports_snippet(busy, port_free) {
+            Some(snippet) => format!(
+                "stop the program using it, or move to free ports: put these lines in {config_file} (into its [node] or [wallet] table if it already has one; add a missing table as shown), then start again:\n{snippet}"
+            ),
+            None => format!("stop the program using it, or set other ports in {config_file}"),
         }
     }
 
@@ -293,6 +413,84 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CLI UX1-4: occupied ports get a copyable `config.toml` snippet with the real keys and
+    /// free ports, which `config.toml` takes as it is.
+    #[test]
+    fn ux1_busy_ports_get_a_snippet_with_free_ports() {
+        let c = Config::new(Network::Testnet);
+        // Testnet: P2P 18533, RPC 18532, indexer 18530, wallet RPC 18538.
+        let busy = [
+            (PortSetting::NodeRpc, 18532),
+            (PortSetting::WalletRpc, 18538),
+        ];
+        // 18533 is the P2P port and 18534 is taken: RPC moves to 18535.
+        let snippet = c.free_ports_snippet(&busy, |p| p != 18534).unwrap();
+        assert_eq!(
+            snippet,
+            "[node]\nrpc_port = 18535\n[wallet]\nrpc_port = 18539"
+        );
+        assert_eq!(c.free_ports_snippet(&[], |_| true), None);
+        assert_eq!(
+            c.free_ports_snippet(&[(PortSetting::NodeP2p, 18533)], |_| false),
+            None,
+            "no free port found"
+        );
+        let all = c
+            .free_ports_snippet(
+                &[
+                    (PortSetting::NodeRpc, 18532),
+                    (PortSetting::NodeIndexer, 18530),
+                    (PortSetting::NodeP2p, 18533),
+                ],
+                |_| true,
+            )
+            .unwrap();
+        // Every chosen port differs from every other setting's.
+        assert_eq!(
+            all,
+            "[node]\nrpc_port = 18534\nindexer_port = 18531\np2p_port = 18535"
+        );
+
+        // The snippet, put into a saved config.toml's tables, is a valid config with those ports.
+        let mut doc: toml::Table = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        for s in [&snippet, &all] {
+            let add: toml::Table = toml::from_str(s).unwrap();
+            for (table, keys) in add {
+                let t = doc
+                    .entry(table)
+                    .or_insert(toml::Value::Table(Default::default()));
+                for (k, v) in keys.as_table().unwrap() {
+                    t.as_table_mut().unwrap().insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let moved: Config = toml::from_str(&toml::to_string(&doc).unwrap()).unwrap();
+        moved.validate().unwrap();
+        assert_eq!(
+            [
+                moved.ports().rpc,
+                moved.ports().indexer,
+                moved.ports().p2p,
+                moved.ports().wallet_rpc
+            ],
+            [18534, 18531, 18535, 18539]
+        );
+
+        // A port really held by another program: found, and the fix names a free one.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut c = Config::new(Network::Regtest);
+        c.node.rpc_port = Some(port);
+        let busy = c.busy_ports(&[PortSetting::NodeRpc, PortSetting::WalletRpc]);
+        assert_eq!(busy, vec![(PortSetting::NodeRpc, port)]);
+        let fix = c.busy_ports_fix(&busy, "/h/.tcash/config.toml");
+        assert!(fix.contains("/h/.tcash/config.toml"), "{fix}");
+        let line = fix.lines().last().unwrap();
+        let free: u16 = line.strip_prefix("rpc_port = ").unwrap().parse().unwrap();
+        assert!(free > port && port_free(free), "{fix}");
+        assert!(fix.contains("\n[node]\nrpc_port = "), "{fix}");
+    }
 
     #[test]
     fn round_trip_and_defaults() {

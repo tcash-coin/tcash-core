@@ -71,7 +71,12 @@ indices: it cannot know which indices were used. The service that chose them kee
    with the same receiver types as before. Each call returns the same string as before the
    restore (the Orchard and P2PKH receivers are derived at the index, the PQ3 receiver at
    2^30 + index), and the wallet watches its receivers from then on. Deriving them queues no
-   rescan.
+   rescan. An index the restored wallet has already recorded by itself (it found a payment to
+   it while scanning, and stored it with the receivers it chooses: Orchard and P2PKH) is
+   handed out with the receiver types requested all the same; only an index a caller already
+   requested with other receiver types is refused (code -4). `tcash_getaddressatindex
+   <account> <index>` shows how one index is held ("requested", with the address and receiver
+   types handed out; "recorded"; "reserved"; or "none") without changing anything.
 3. Has the wallet rescan once: stop it, run `tcash-wallet --datadir <datadir> repair rescan`
    (from the wallet's birthday; `--from-height <h>` to start later), and start it again. The
    wallet scans the blocks again at startup, finding deposits made to these receivers before

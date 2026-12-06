@@ -156,7 +156,8 @@ module.exports = function(logger){
 
                 var authString = authorized ? 'Authorized' : 'Unauthorized ';
 
-                logger.debug(logSystem, logComponent, logSubCat, authString + ' ' + workerName + ':' + password + ' [' + ip + ']');
+                // TCASH (CHANGES POOL-6, audit FC-24): never log the miner's password.
+                logger.debug(logSystem, logComponent, logSubCat, authString + ' ' + workerName + ' [' + ip + ']');
                 callback({
                     error: null,
                     authorized: authorized,

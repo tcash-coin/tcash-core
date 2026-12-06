@@ -1734,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "tcash"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "flate2",
@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "tcash-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "age",
  "flate2",

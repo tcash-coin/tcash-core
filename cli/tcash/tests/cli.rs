@@ -307,6 +307,102 @@ fn node_commands_without_binaries() {
     assert_eq!(doc["data"]["lines"].as_array().unwrap().len(), 0);
 }
 
+/// Audit S9: any command rotates a log that reached 64 MiB, in place (its process may be
+/// writing it), and leaves smaller ones alone.
+#[test]
+fn audit_s9_any_command_rotates_a_full_log() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    tcash(&home, &["init", "--network", "regtest", "--json"]);
+    let logs = home.join("logs");
+    let big = logs.join("zebrad-regtest.log");
+    let small = logs.join("tcash-wallet-regtest.log");
+    let mut text = b"first line\n".to_vec();
+    text.resize(64 << 20, b'x');
+    std::fs::write(&big, &text).unwrap();
+    std::fs::write(&small, "small\n").unwrap();
+    let (code, _, _) = tcash(&home, &["node", "status", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        std::fs::metadata(&big).unwrap().len(),
+        0,
+        "emptied in place"
+    );
+    assert_eq!(
+        std::fs::metadata(logs.join("zebrad-regtest.log.1"))
+            .unwrap()
+            .len(),
+        64 << 20
+    );
+    assert_eq!(std::fs::read_to_string(&small).unwrap(), "small\n");
+    assert!(!logs.join("tcash-wallet-regtest.log.1").exists());
+}
+
+/// PLAN P61 (2): `node reset` needs a confirmation, then deletes this network's node state and
+/// nothing else (not the wallet, not config.toml, not the node's generated config), and says
+/// what to do about a wallet that scanned a chain of the node's own.
+#[test]
+fn node_reset_deletes_the_node_state_only() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    tcash(&home, &["init", "--network", "testnet", "--json"]);
+    let state = home.join("node/testnet/state");
+    std::fs::create_dir_all(state.join("v27/testnet")).unwrap();
+    std::fs::write(state.join("v27/testnet/CURRENT"), "x").unwrap();
+    std::fs::write(home.join("node/testnet/zebrad.toml"), "x").unwrap();
+    let wallet = home.join("wallet/testnet");
+    std::fs::create_dir_all(&wallet).unwrap();
+    std::fs::write(wallet.join("wallet.db"), "w").unwrap();
+    let config = std::fs::read(home.join("config.toml")).unwrap();
+
+    // Without a terminal and without --yes: refused, nothing deleted.
+    let (code, doc, _) = tcash(&home, &["node", "reset", "--json"]);
+    assert_eq!(
+        (code, doc["error"]["code"].as_str()),
+        (8, Some("confirmation_required")),
+        "{doc}"
+    );
+    assert!(
+        doc["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("node reset --json --yes"),
+        "{doc}"
+    );
+    assert!(state.join("v27/testnet/CURRENT").exists());
+
+    let (code, doc, _) = tcash(&home, &["node", "reset", "--yes", "--json"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["command"], "node reset");
+    let data = &doc["data"];
+    assert_eq!(data["network"], "testnet");
+    assert_eq!(data["removed"], true);
+    assert_eq!(data["node"], "not_running");
+    assert_eq!(data["wallet"], "not_running");
+    assert_eq!(data["wallet_exists"], true);
+    assert_eq!(data["next_steps"][0], "tcash node start");
+    assert!(
+        data["state_dir"]
+            .as_str()
+            .unwrap()
+            .ends_with("node/testnet/state")
+    );
+    assert!(!state.exists());
+    assert!(home.join("node/testnet/zebrad.toml").exists());
+    assert_eq!(std::fs::read(wallet.join("wallet.db")).unwrap(), b"w");
+    assert_eq!(std::fs::read(home.join("config.toml")).unwrap(), config);
+    let warning = doc["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("the wallet was kept"), "{warning}");
+    assert!(
+        warning.contains("tcash init --restore --phrase-file <FILE> --network testnet"),
+        "{warning}"
+    );
+
+    // Again: nothing left to delete, still fine.
+    let (code, doc, _) = tcash(&home, &["node", "reset", "--yes", "--json"]);
+    assert_eq!((code, &doc["data"]["removed"]), (0, &Value::Bool(false)));
+}
+
 #[test]
 fn doctor_fails_with_data_and_status_never_fails() {
     let d = tempfile::tempdir().unwrap();
@@ -376,6 +472,134 @@ fn doctor_fails_with_data_and_status_never_fails() {
     assert_eq!(code, 2);
     let (code, _, _) = tcash(&home, &["mine", "status", "--wait", "shares", "--json"]);
     assert_eq!(code, 2);
+}
+
+/// CLI UX1-5: after `wallet backup --to-file`, `status` says the phrase was exported and only
+/// its offline backup isn't confirmed (`wallet.backup_exported_to`), not "not backed up yet".
+#[cfg(unix)]
+#[test]
+fn ux1_status_says_an_exported_phrase_awaits_confirmation() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    let build = d.path().join("build");
+    fake_build(&build);
+    tcash(&home, &["init", "--network", "regtest", "--json"]);
+    let (code, doc, _) = tcash(
+        &home,
+        &["install", "--from-dir", build.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(code, 0, "{doc}");
+    let (_, doc, _) = tcash(&home, &["status", "--json"]);
+    assert_eq!(
+        doc["data"]["wallet"]["backup_exported_to"],
+        serde_json::json!([])
+    );
+    assert!(
+        doc["warnings"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("the recovery phrase is not backed up yet"),
+        "{doc}"
+    );
+    // What `--to-file` records (the fake wallet can't export a phrase).
+    let phrase = d.path().join("phrase.txt");
+    std::fs::write(&phrase, "words").unwrap();
+    let state = home.join("wallet/regtest/state.json");
+    let mut s: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    s["phrase_files"] = serde_json::json!([phrase.to_str().unwrap()]);
+    std::fs::write(&state, s.to_string()).unwrap();
+    let (code, doc, _) = tcash(&home, &["status", "--json"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["data"]["wallet"]["backup_confirmed"], false);
+    assert_eq!(
+        doc["data"]["wallet"]["backup_exported_to"],
+        serde_json::json!([phrase.to_str().unwrap()])
+    );
+    let w = doc["warnings"][0].as_str().unwrap();
+    assert!(
+        w.starts_with(&format!(
+            "Recovery phrase exported to {}; offline backup not confirmed yet: ",
+            phrase.display()
+        )) && w.contains("run: tcash wallet backup --confirm"),
+        "{w}"
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tcash"))
+        .args(["status"])
+        .env("TCASH_HOME", &home)
+        .env("TCASH_NO_UPDATE_CHECK", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains(&format!(
+            "\nBackup:    Recovery phrase exported to {};",
+            phrase.display()
+        )) && !text.contains("not backed up yet"),
+        "{text}"
+    );
+    let (_, doc, _) = tcash(&home, &["doctor", "--json"]);
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    let b = checks.iter().find(|c| c["id"] == "wallet_backup").unwrap();
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Recovery phrase exported to "),
+        "{b}"
+    );
+}
+
+/// CLI UX1-4: `doctor` names an occupied port and gives a `config.toml` snippet with a free one.
+#[test]
+fn ux1_doctor_gives_free_ports_for_occupied_ones() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    tcash(&home, &["init", "--network", "regtest", "--json"]);
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let config = home.join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("\n[node]\n"), "{text}");
+    std::fs::write(
+        &config,
+        text.replace("\n[node]\n", &format!("\n[node]\nrpc_port = {port}\n")),
+    )
+    .unwrap();
+    let (code, doc, _) = tcash(&home, &["doctor", "--json"]);
+    assert_eq!(code, 7, "{doc}");
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    let ports = checks.iter().find(|c| c["id"] == "ports").unwrap();
+    assert_eq!(ports["status"], "fail", "{ports}");
+    assert_eq!(
+        ports["message"],
+        format!("in use by another program: RPC {port}")
+    );
+    let fix = ports["fix"].as_str().unwrap();
+    assert!(fix.contains(config.to_str().unwrap()), "{fix}");
+    let (_, snippet) = fix.split_once(":\n").unwrap();
+    let free: u16 = snippet
+        .strip_prefix("[node]\nrpc_port = ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(free > port, "{fix}");
+    // Text: the snippet indented under the check, still copyable.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tcash"))
+        .args(["doctor"])
+        .env("TCASH_HOME", &home)
+        .env("TCASH_NO_UPDATE_CHECK", "1")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // Under the fix's text: 7 + 14 + 6 spaces.
+    let pad = " ".repeat(27);
+    assert!(
+        text.contains(&format!("\n{pad}[node]\n{pad}rpc_port = {free}\n")),
+        "{text}"
+    );
+    drop(held);
 }
 
 #[cfg(unix)]
@@ -1152,8 +1376,10 @@ fn signed_release(dir: &Path, kp: &minisign::KeyPair, version: &str, extra: &str
 
 /// FC-15b: a rollback and a same-version archive mismatch have their own exit codes and error
 /// codes, and no runnable hint (an agent runs `error.hint`; it must never be led to
-/// `--allow-downgrade`); a revoked release and plain HTTP keep theirs.
-#[cfg(unix)]
+/// `--allow-downgrade`); a revoked release and plain HTTP keep theirs. Needs a key from
+/// `config.toml`, trusted only with the `test-release-keys` feature (audit T6): run with
+/// `cargo test --locked --features test-release-keys`.
+#[cfg(all(unix, feature = "test-release-keys"))]
 #[test]
 fn release_rollbacks_have_their_own_codes_and_no_runnable_hint() {
     let d = tempfile::tempdir().unwrap();
@@ -1247,6 +1473,7 @@ fn schema_lists_every_exit_code() {
     for c in [
         tcash_core::ErrorCode::RollbackRefused,
         tcash_core::ErrorCode::ArchiveMismatch,
+        tcash_core::ErrorCode::NoPeers,
     ] {
         let row = format!("| {} | `{}` |", c.exit_code(), c.as_str());
         assert!(agents.contains(&row), "AGENTS.md lacks {row}");
@@ -1254,7 +1481,7 @@ fn schema_lists_every_exit_code() {
 }
 
 /// `tcash` with the daily update check (PLAN P54) as a person has it: on unless `no_check`.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "test-release-keys"))]
 fn tcash_checking(home: &Path, args: &[&str], no_check: bool) -> (i32, Value, Output) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tcash"));
     cmd.args(args)
@@ -1272,7 +1499,8 @@ fn tcash_checking(home: &Path, args: &[&str], no_check: bool) -> (i32, Value, Ou
 /// PLAN P54: any command says when a newer signed release exists (JSON: `update_available`;
 /// text: one line on stderr), at most one request a day, never for install and update, never
 /// changing the exit code, and not when turned off or when the release host doesn't answer.
-#[cfg(unix)]
+/// Needs a key from `config.toml`: only with the `test-release-keys` feature (audit T6).
+#[cfg(all(unix, feature = "test-release-keys"))]
 #[test]
 fn every_command_announces_a_newer_signed_release() {
     let d = tempfile::tempdir().unwrap();
@@ -1381,6 +1609,53 @@ fn every_command_announces_a_newer_signed_release() {
     assert!(took < std::time::Duration::from_secs(6), "{took:?}");
     let c: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
     assert_eq!(c["url"], format!("https://127.0.0.1:{port}/"));
+}
+
+/// Audit T6: a release build (no `test-release-keys` feature) ignores signing keys added to
+/// `config.toml` (`release.trusted_public_keys`): a release signed only with such a key is not
+/// verified (exit 5) and nothing is installed; `doctor` warns that the list is set. A test
+/// build trusts the key and installs.
+#[cfg(unix)]
+#[test]
+fn keys_added_to_the_config_are_ignored_by_a_release_build() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("home");
+    let rel = d.path().join("rel");
+    let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    signed_release(&rel, &kp, "v0.2.0", "a", "TCASH v0.2.0");
+    tcash(&home, &["init", "--network", "regtest", "--json"]);
+    let config = home.join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap().replacen(
+        "trusted_public_keys = []",
+        &format!("trusted_public_keys = [\"{}\"]", kp.pk.to_base64()),
+        1,
+    );
+    std::fs::write(&config, text).unwrap();
+    let (code, doc, _) = tcash(
+        &home,
+        &["install", "--url", &rel.display().to_string(), "--json"],
+    );
+    if cfg!(feature = "test-release-keys") {
+        assert_eq!(code, 0, "{doc}");
+        assert!(home.join("bin/zebrad").exists());
+    } else {
+        assert_eq!(
+            (code, doc["error"]["code"].as_str()),
+            (5, Some("verification_failed")),
+            "{doc}"
+        );
+        assert!(!home.join("bin/zebrad").exists());
+    }
+    let (_, doc, _) = tcash(&home, &["doctor", "--json"]);
+    let checks = doc["data"]["checks"].as_array().unwrap();
+    let keys = checks.iter().find(|c| c["id"] == "release_keys").unwrap();
+    assert_eq!(keys["status"], "warn", "{keys}");
+    let message = keys["message"].as_str().unwrap();
+    assert_eq!(
+        message.contains("this tcash ignores it"),
+        !cfg!(feature = "test-release-keys"),
+        "{message}"
+    );
 }
 
 /// PLAN P57 (review of INST2, item 2): a signed release installs before `init`, as the one-line

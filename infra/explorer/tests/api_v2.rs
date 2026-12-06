@@ -393,7 +393,7 @@ async fn mempool_charts_supply_health() {
     let list = app.get("/api/v2/charts").await;
     assert_eq!(list.header("cache-control"), Some("public, max-age=60"));
     let list = list.json();
-    assert_eq!(list["series"].as_array().unwrap().len(), 12);
+    assert_eq!(list["series"].as_array().unwrap().len(), 14);
     for series in list["series"].as_array().unwrap() {
         let id = series["id"].as_str().unwrap();
         for range in ["24h", "7d", "30d", "90d", "1y", "all"] {
@@ -446,6 +446,35 @@ async fn mempool_charts_supply_health() {
         .map(|p| &p[1])
         .collect();
     assert!(values.contains(&&json!(1.0 / 3.0)), "{share}");
+    // The counts behind `shielded_share`: per bucket, shielded ÷ non-coinbase is that bucket's share.
+    let shielded = app
+        .get("/api/v2/charts/shielded_transactions?range=all")
+        .await
+        .json();
+    let noncoinbase = app
+        .get("/api/v2/charts/noncoinbase_transactions?range=all")
+        .await
+        .json();
+    let points = |v: &Value| -> Vec<(i64, i64)> {
+        v["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_i64().unwrap(), p[1].as_i64().unwrap()))
+            .collect()
+    };
+    let (sh, nc) = (points(&shielded), points(&noncoinbase));
+    assert_eq!(sh.len(), nc.len(), "{shielded} {noncoinbase}");
+    assert!(sh.iter().map(|p| p.1).sum::<i64>() > 0, "{shielded}");
+    for (((t, s), (t2, n)), p) in sh.iter().zip(&nc).zip(share["points"].as_array().unwrap()) {
+        assert_eq!((t, t), (t2, &p[0].as_i64().unwrap()));
+        let expected = if *n == 0 {
+            json!(null)
+        } else {
+            json!(*s as f64 / *n as f64)
+        };
+        assert_eq!(p[1], expected, "bucket {t}");
+    }
     let pq = app.get("/api/v2/charts/pq3_value?range=all").await.json();
     assert_eq!(
         pq["points"].as_array().unwrap().last().unwrap()[1],

@@ -462,19 +462,34 @@ impl StartCmd {
             misbehavior_sender.clone(),
         );
 
-        // TCASH Testnet only: let a node running the internal miner with no peers mine alone.
+        // TCASH Testnet only: let a bootstrap node (`mining.tcash_testnet_solo_bootstrap`)
+        // running the internal miner with no peers mine alone.
         // See `SyncStatus::with_tcash_testnet_solo_mining()`.
         #[cfg(feature = "internal-miner")]
         let sync_status = {
             let internal_miner_enabled = config.mining.is_internal_miner_enabled();
+            let solo_bootstrap = config.mining.tcash_testnet_solo_bootstrap;
             if sync::tcash_testnet_solo_mining_allowed(
                 &config.network.network,
                 internal_miner_enabled,
+                solo_bootstrap,
             ) {
                 info!(
                     "TCASH Testnet solo mining: the internal miner will mine on the local tip \
-                     while this node has no peers"
+                     while this node has no peers (mining.tcash_testnet_solo_bootstrap)"
                 );
+            } else if internal_miner_enabled && !solo_bootstrap {
+                match &config.network.network {
+                    Network::Tcash(params)
+                        if params.kind() == zebra_chain::parameters::tcash::TcashKind::Testnet =>
+                    {
+                        info!(
+                            "the internal miner waits for peers and mines only once this node is \
+                         synced to the network tip"
+                        )
+                    }
+                    Network::Mainnet | Network::Testnet(_) | Network::Tcash(_) => {}
+                }
             }
 
             let address_metrics = address_book
@@ -484,6 +499,7 @@ impl StartCmd {
             sync_status.with_tcash_testnet_solo_mining(
                 &config.network.network,
                 internal_miner_enabled,
+                solo_bootstrap,
                 sync::LivePeerCount::new(move || address_metrics.borrow().recently_live),
             )
         };

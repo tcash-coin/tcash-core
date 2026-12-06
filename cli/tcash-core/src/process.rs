@@ -19,8 +19,9 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System};
 use crate::error::{Error, ErrorCode, Result};
 use crate::fsutil;
 
-/// Logs bigger than this are rotated when the process starts.
-const ROTATE_BYTES: u64 = 64 << 20;
+/// Logs bigger than this are rotated: when their process starts ([`Managed::start`]), and while it
+/// runs, by every `tcash` command ([`rotate_logs`], audit S9).
+pub const ROTATE_BYTES: u64 = 64 << 20;
 /// Rotated logs kept: `<log>.1` … `<log>.3`.
 const ROTATE_KEEP: u32 = 3;
 
@@ -161,19 +162,79 @@ impl Managed {
     }
 }
 
+/// `<log>.<i>`: an older part of `log` (`.1` the newest).
+pub fn rotated_name(log: &Path, i: u32) -> PathBuf {
+    PathBuf::from(format!("{}.{i}", log.display()))
+}
+
+/// Makes room for a new `<log>.1`: `.1` → `.2` … up to `.ROTATE_KEEP`, the oldest dropped.
+fn shift_rotated(log: &Path) {
+    let _ = fs::remove_file(rotated_name(log, ROTATE_KEEP));
+    for i in (1..ROTATE_KEEP).rev() {
+        let _ = fs::rename(rotated_name(log, i), rotated_name(log, i + 1));
+    }
+}
+
+fn over(log: &Path, limit: u64) -> bool {
+    fs::metadata(log).map(|m| m.len() >= limit).unwrap_or(false)
+}
+
+/// Rotates a log nobody writes (its process is about to start) by renaming it.
 fn rotate(log: &Path) {
-    if fs::metadata(log)
-        .map(|m| m.len() < ROTATE_BYTES)
-        .unwrap_or(true)
-    {
+    if !over(log, ROTATE_BYTES) {
         return;
     }
-    let name = |i: u32| PathBuf::from(format!("{}.{i}", log.display()));
-    let _ = fs::remove_file(name(ROTATE_KEEP));
-    for i in (1..ROTATE_KEEP).rev() {
-        let _ = fs::rename(name(i), name(i + 1));
+    shift_rotated(log);
+    let _ = fs::rename(log, rotated_name(log, 1));
+}
+
+/// Rotates every log in `dir` (`~/.tcash/logs`) that has reached [`ROTATE_BYTES`], also while
+/// its process runs and writes it (audit S9). Every `tcash` command calls it, so a node that runs
+/// for weeks keeps a bounded log as long as something (`status`, `doctor`, `mine status`, an
+/// agent's polling) runs `tcash` now and then. Never fails: a log it can't rotate is left as it is.
+///
+/// **Copy, then truncate**, not rename: zebrad, the wallet and the pool miner keep writing to the
+/// descriptor [`Managed::start`] gave them, and would go on filling a renamed file. `start` opens
+/// the log in append mode (`O_APPEND`), shared by the child's stdout and stderr, so after the
+/// truncation each write lands at the new end, offset 0 (POSIX, Linux and macOS alike): no file
+/// full of zeros, no reopening, nothing to signal. Lines written between the end of the copy and
+/// the truncation (microseconds) are lost. A lock (`logs/.rotate.lock`, never waited for) keeps
+/// two commands from rotating the same log twice.
+pub fn rotate_logs(dir: &Path) {
+    rotate_logs_over(dir, ROTATE_BYTES);
+}
+
+pub(crate) fn rotate_logs_over(dir: &Path, limit: u64) {
+    // Never creates the directory: a command run before `init` leaves no trace.
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let logs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "log") && over(p, limit))
+        .collect();
+    if logs.is_empty() {
+        return;
     }
-    let _ = fs::rename(log, name(1));
+    let Ok(_lock) = fsutil::DirLock::acquire(&dir.join(".rotate.lock")) else {
+        return;
+    };
+    for log in logs {
+        // Again under the lock: another command may have rotated it meanwhile.
+        if over(&log, limit) {
+            let _ = copy_truncate(&log);
+        }
+    }
+}
+
+/// Copies `log` into a new `<log>.1` and empties it; its writers' descriptors stay valid.
+fn copy_truncate(log: &Path) -> std::io::Result<()> {
+    let mut src = fs::File::open(log)?;
+    shift_rotated(log);
+    let mut dst = fs::File::create(rotated_name(log, 1))?;
+    // Up to the end of the file as it is when the copy finishes.
+    std::io::copy(&mut src, &mut dst)?;
+    OpenOptions::new().write(true).open(log)?.set_len(0)
 }
 
 #[cfg(unix)]
@@ -595,6 +656,69 @@ mod tests {
         let (rec, _) = m.start(Path::new("/bin/sh"), &args, d.path()).unwrap();
         let e = wait_ready(&m, &rec, Duration::from_secs(10), || false).unwrap_err();
         assert!(e.message.contains("boom"), "{e}");
+    }
+
+    /// Audit S9: a log rotates while its process keeps writing it, and the process's next lines
+    /// go to the start of the emptied log (append mode: no run of zeros before them).
+    #[test]
+    fn audit_s9_a_running_processs_log_rotates_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let m = managed(d.path());
+        let args = vec![
+            "-c".to_string(),
+            "i=0; while :; do i=$((i+1)); echo line $i; sleep 0.02; done".to_string(),
+        ];
+        let (rec, _) = m.start(Path::new("/bin/sh"), &args, d.path()).unwrap();
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !what() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(what());
+        };
+        let len = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        wait_for(&|| len(&m.log_file) >= 2000);
+        let logs = m.log_file.parent().unwrap().to_path_buf();
+        // Under the limit: nothing happens.
+        rotate_logs_over(&logs, 1 << 30);
+        assert!(!rotated_name(&m.log_file, 1).exists());
+        rotate_logs_over(&logs, 1000);
+        let first = fs::read_to_string(rotated_name(&m.log_file, 1)).unwrap();
+        assert!(first.starts_with(START_BANNER), "{first}");
+        assert!(first.len() >= 2000);
+        // The same process goes on writing, into the emptied log.
+        assert_eq!(m.running(), Some(rec));
+        wait_for(&|| {
+            fs::read_to_string(&m.log_file)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                >= 3
+        });
+        let after = fs::read(&m.log_file).unwrap();
+        assert!(
+            after.len() < first.len() && after.starts_with(b"line "),
+            "{:?}",
+            String::from_utf8_lossy(&after[..after.len().min(64)])
+        );
+        assert!(!after.contains(&0), "no zeros before the new lines");
+        // Again and again: older parts move up, at most ROTATE_KEEP are kept.
+        for _ in 0..=ROTATE_KEEP {
+            wait_for(&|| len(&m.log_file) >= 200);
+            rotate_logs_over(&logs, 200);
+        }
+        for i in 1..=ROTATE_KEEP {
+            assert!(rotated_name(&m.log_file, i).exists(), "{i}");
+        }
+        assert!(!rotated_name(&m.log_file, ROTATE_KEEP + 1).exists());
+        m.stop(Duration::from_secs(10)).unwrap();
+        // Other files (not `*.log`) are left alone, and a missing directory isn't created.
+        fs::write(logs.join("notes.txt"), vec![b'x'; 5000]).unwrap();
+        rotate_logs_over(&logs, 200);
+        assert!(!logs.join("notes.txt.1").exists());
+        let missing = d.path().join("none");
+        rotate_logs_over(&missing, 1);
+        assert!(!missing.exists());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::{
     amount::Amount,
     block::{self, Height},
     parameters::{
+        checkpoint::list::TCASH_TESTNET_CHECKPOINT_LIST,
         constants::magics,
         network::testnet::{self, ConfiguredActivationHeights, ConfiguredCheckpoints},
         subsidy::constants::PRE_BLOSSOM_HALVING_INTERVAL,
@@ -180,7 +181,8 @@ impl Parameters {
     /// - no funding streams, lockbox disbursements or temporary Orchard-disabling soft fork,
     /// - no slow start, and Zcash Mainnet's pre- and post-Blossom halving intervals,
     /// - an initial NSM value balance of zero, with the calculated ZIP 237 reissuance height,
-    /// - a genesis-only checkpoint list,
+    /// - a checkpoint list: TCASH Testnet's shipped list (`tcash-test-checkpoints.txt`, audit T5),
+    ///   genesis only on TCASH Mainnet (no chain yet) and TCASH Regtest,
     /// - no transparent outputs in coinbase spends.
     ///
     /// TCASH Mainnet and Testnet use a PoW limit of `2^251 - 1` and full PoW validation.
@@ -219,6 +221,12 @@ impl Parameters {
             Some(height) => builder.with_tcash_pq_activation_height(height),
             None => builder,
         };
+        let checkpoints = match kind {
+            TcashKind::Testnet => {
+                ConfiguredCheckpoints::from(TCASH_TESTNET_CHECKPOINT_LIST.clone())
+            }
+            TcashKind::Mainnet | TcashKind::Regtest => ConfiguredCheckpoints::Default(false),
+        };
         let builder = builder
             .clear_funding_streams()
             .with_lockbox_disbursements(Vec::new())
@@ -231,8 +239,8 @@ impl Parameters {
             .with_disable_pow(disable_pow)
             .with_unshielded_coinbase_spends(false)
             .with_initial_nsm_value_balance(Amount::zero())
-            .with_checkpoints(ConfiguredCheckpoints::Default(false))
-            .expect("genesis-only checkpoint list is valid");
+            .with_checkpoints(checkpoints)
+            .expect("hard-coded TCASH checkpoint lists are valid");
 
         let inner = testnet::Parameters::new_tcash(
             builder,

@@ -250,7 +250,7 @@ picks one (owner question 5).
 | **G3** Wallet | First run (create, restore, mandatory backup with quiz), seed window, Receive (QR, ZIP 321), Send (privacy policy, fee preview, confirmation), Shield, keychain protection | 6–8 | G0, G2 |
 | **G4** Mining and settings | Mining (solo, pool, GPU where available), network switching, tray and background, start at login, logs | 4–5 | G2 |
 | **G5** Packaging | Linux AppImage and `.deb`; macOS arm64 `.dmg` (signed and notarized if the account exists); Windows installer (signed if a certificate exists); release builds of zebrad and tcash-wallet for macOS and Windows (also unblocks the CLI there); reproducibility notes; RELEASING.md additions; verified update notice | 5–8, plus **0–10 for Windows** if zebrad or tcash-wallet need porting fixes (unverified) | G3, G4, owner signing answers |
-| **G6** Test and review | E2E suite on Regtest (Linux test machine), agent-driven scenario test, accessibility pass, independent security review of IPC and seed handling (P43: significant work gets an independent review) | 4–6 | G5 |
+| **G6** Test and review | E2E suite on Regtest (Linux test machine), agent-driven scenario test, accessibility pass, independent security review of IPC and seed handling | 4–6 | G5 |
 | **G7** One-click update | Tauri updater signed with the release key, cross-checked against `SHA256SUMS` | 2–3 | after the first GUI release |
 
 Total about 30–45 agent-days of work; calendar time depends on parallel streams (G1 with G0; G4 with G3).

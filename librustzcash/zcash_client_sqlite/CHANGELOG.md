@@ -23,6 +23,8 @@ workspace.
   and `WalletDb::{unmined_own_transactions, unmined_input_sources,
   unmined_transaction_can_be_mined, mark_transaction_failed}`.
 - `zcash_client_sqlite::error::SqliteClientError::TcashPq3`.
+- `zcash_client_sqlite::tcash_addresses` (`AddressAtIndex`, `IndexOrigin`) and
+  `WalletDb::tcash_address_at_index`.
 - A wallet database migration adding the `transactions.tcash_failed_expiry_height`
   column and the `tcash_failed_transaction_restore` trigger, which keep and
   restore the real expiry height of a transaction marked failed.
@@ -33,6 +35,9 @@ workspace.
   unified address given out with a PQ3 receiver; several may share one), and the
   `tcash_pq3_pending_spends` table (spends of PQ3 outputs scanned before the
   outputs themselves, applied when the outputs are found).
+- A wallet database migration adding the `tcash_requested_addresses` table
+  (the receivers a caller asked for at an address stored at a diversifier
+  index).
 
 ### Changed
 - On the TCASH networks, a shielded note received in a coinbase transaction is
@@ -52,7 +57,18 @@ workspace.
   `WalletWrite::get_address_for_index` and transparent gap-address generation
   omit Sapling from their requests, and a request that requires a Sapling
   receiver fails with `AddressGenerationError::ReceiverTypeNotSupported`.
+  So does the address recorded for a diversifier index when a received note
+  paid to it is stored (it has the Orchard and, below 2^31, P2PKH receivers).
   Zcash networks are unchanged.
+- On the TCASH networks, `WalletWrite::get_address_for_index` at a diversifier
+  index whose address the wallet stored and exposed by itself (when a received
+  note paid to it was stored) and no caller has asked for returns the address
+  with the requested receivers instead of failing with
+  `SqliteClientError::DiversifierIndexReuse`; the stored address is widened to
+  the receivers of both. It still fails for an index a caller asked for with
+  other receivers (through `get_address_for_index` or
+  `get_next_available_address`), and the error then carries the address that
+  caller was given. Zcash networks are unchanged.
 
 ## [0.23.0] - 2026-10-21
 

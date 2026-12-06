@@ -1,6 +1,7 @@
 var redis = require('redis');
 var Stratum = require('stratum-pool');
 var CreateRedisClient = require('./createRedisClient.js');
+var roundRetention = require('./roundRetention.js');
 
 
 
@@ -66,6 +67,13 @@ module.exports = function(logger, poolConfig){
         }
     });
 
+    // TCASH (CHANGES POOL-8, audit FC-33a): with payouts off, keep only the newest
+    // `blockRetention` found blocks (default 1000) and their rounds in Redis; 0 keeps everything.
+    // With payouts on, the payment processor owns these keys and nothing is trimmed here.
+    var payoutsOn = !!(poolConfig.paymentProcessing && poolConfig.paymentProcessing.enabled);
+    var keepBlocks = payoutsOn ? 0 :
+        (poolConfig.blockRetention === undefined ? 1000 : poolConfig.blockRetention);
+
     this.handleShare = function(isValidShare, isValidBlock, shareData) {
 
         var redisCommands = [];
@@ -97,6 +105,13 @@ module.exports = function(logger, poolConfig){
         connection.multi(redisCommands).exec(function(err, replies){
             if (err)
                 logger.error(logSystem, logComponent, logSubCat, 'Error with share processor multi ' + JSON.stringify(err));
+            else if (isValidBlock && keepBlocks > 0)
+                roundRetention.trimRounds(connection, coin, keepBlocks, function(error, removed){
+                    if (error)
+                        logger.error(logSystem, logComponent, logSubCat, 'Error trimming old rounds ' + JSON.stringify(error));
+                    else if (removed.length)
+                        logger.debug(logSystem, logComponent, logSubCat, 'Removed ' + removed.length + ' old blocks and their rounds from Redis');
+                });
         });
     };
 

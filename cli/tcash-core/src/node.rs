@@ -152,7 +152,7 @@ pub fn start_zebrad(
     if m.running().is_some() {
         return Ok(ProcessState::of(&m, false));
     }
-    check_ports_free(config)?;
+    check_ports_free(home, config)?;
     home.create_layout(config.network)?;
     let toml_path = home.node_dir(config.network).join("zebrad.toml");
     crate::fsutil::write_atomic(
@@ -174,18 +174,27 @@ pub fn start_zebrad(
 }
 
 /// Refuses to start if another program already listens on one of the node's local ports.
-fn check_ports_free(config: &Config) -> Result<()> {
-    let p = config.ports();
-    for (what, port) in [("RPC", p.rpc), ("indexer", p.indexer), ("P2P", p.p2p)] {
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
-            return Err(Error::new(
-                ErrorCode::Usage,
-                format!("the node's {what} port {port} is in use by another program"),
-            )
-            .hint("stop that program, or set another port in config.toml ([node])"));
-        }
+/// The hint names free ports to move to, as a `config.toml` snippet (CLI UX1-4).
+fn check_ports_free(home: &Home, config: &Config) -> Result<()> {
+    use crate::config::PortSetting;
+    let busy = config.busy_ports(&[
+        PortSetting::NodeRpc,
+        PortSetting::NodeIndexer,
+        PortSetting::NodeP2p,
+    ]);
+    if busy.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let what = busy
+        .iter()
+        .map(|(s, port)| format!("{} port {port}", s.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(Error::new(
+        ErrorCode::Usage,
+        format!("the node's {what}: in use by another program"),
+    )
+    .hint(config.busy_ports_fix(&busy, &home.config_file().display().to_string())))
 }
 
 /// Stops zebrad gracefully.
@@ -267,6 +276,40 @@ pub fn status(home: &Home, config: &Config) -> NodeStatus {
         s.mempool_active = mempool_active(&c);
     }
     s
+}
+
+/// How long `mine start` (solo) waits for the node's first peer before it refuses (PLAN P61
+/// (2)). A node just started finds its peers through the DNS seeder within seconds.
+pub const PEER_WAIT: Duration = Duration::from_secs(90);
+
+/// The node's connected peers (`getnetworkinfo`'s `connections`).
+pub fn peer_count(c: &RpcClient) -> Result<u64> {
+    let n = c.call("getnetworkinfo", json!([]))?;
+    n["connections"]
+        .as_u64()
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "getnetworkinfo has no connections"))
+}
+
+/// Waits, at most `timeout` and asking every `every`, until the node has a peer. Returns the
+/// last peer count (0: still none at the deadline). Errors only when the node doesn't answer.
+/// Calls `waiting` with the time waited so far after each answer of no peers (for progress).
+pub fn wait_for_peers(
+    c: &RpcClient,
+    timeout: Duration,
+    every: Duration,
+    mut waiting: impl FnMut(Duration),
+) -> Result<u64> {
+    let t0 = std::time::Instant::now();
+    let deadline = t0 + timeout;
+    loop {
+        let peers = peer_count(c)?;
+        let now = std::time::Instant::now();
+        if peers > 0 || now >= deadline {
+            return Ok(peers);
+        }
+        waiting(now - t0);
+        std::thread::sleep(every.min(deadline - now));
+    }
 }
 
 /// The txid `gettxout` is asked about by [`mempool_active`]: no transaction has it.
@@ -369,6 +412,56 @@ pub fn logs(
 ) -> Result<(PathBuf, Vec<String>)> {
     let path = log_file(home, config, c);
     Ok((path.clone(), crate::fsutil::tail_lines(&path, lines)?))
+}
+
+/// What `node reset` did.
+#[derive(Debug, Serialize)]
+pub struct ResetReport {
+    /// The network whose node was reset.
+    pub network: crate::Network,
+    /// The node's state directory (`node/<network>/state/`).
+    pub state_dir: String,
+    /// Whether it existed and was deleted.
+    pub removed: bool,
+    /// How the node was stopped.
+    pub node: StopOutcome,
+    /// How the wallet was stopped (it reads the node's state directory).
+    pub wallet: StopOutcome,
+    /// Whether this network has a wallet. Its data was not touched.
+    pub wallet_exists: bool,
+}
+
+/// `node reset` (PLAN P61 (2)): stops the wallet (it reads the node's state) and the node, then
+/// deletes this network's node state directory, and nothing else: not the wallet, not
+/// `config.toml`, not the node's generated config or peer cache. The next `node start` syncs the
+/// chain again from the network. Neither process is started again.
+pub fn reset(home: &Home, config: &Config) -> Result<ResetReport> {
+    let n = config.network;
+    let wallet = crate::wallet::stop(home, n)?;
+    let node = stop_zebrad(home, config)?;
+    let dir = home.node_state_dir(n);
+    let removed = remove_tree(&dir)?;
+    Ok(ResetReport {
+        network: n,
+        state_dir: dir.display().to_string(),
+        removed,
+        node,
+        wallet,
+        wallet_exists: crate::wallet::exists(home, n),
+    })
+}
+
+/// Deletes `dir` and everything in it; a symbolic link is removed itself, never followed.
+/// Returns whether it existed.
+fn remove_tree(dir: &std::path::Path) -> Result<bool> {
+    let removed = match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(dir.display(), e)),
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(dir),
+        Ok(_) => std::fs::remove_file(dir),
+    };
+    removed.map_err(|e| Error::io(format!("deleting {}", dir.display()), e))?;
+    Ok(true)
 }
 
 /// The JSON value of a call, or `null` when it fails (for best-effort reports).

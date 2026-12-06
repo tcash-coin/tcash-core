@@ -15,6 +15,7 @@ var PaymentProcessor = require('./libs/paymentProcessor.js');
 var Website = require('./libs/website.js');
 var ProfitSwitch = require('./libs/profitSwitch.js');
 var CreateRedisClient = require('./libs/createRedisClient.js');
+var TimeShareTracker = require('./libs/timeShareTracker.js');
 
 var algos = require('stratum-pool/lib/algoProperties.js');
 
@@ -193,8 +194,6 @@ function roundTo(n, digits) {
     return +(test.toFixed(digits));
 }
 
-var _lastStartTimes = [];
-var _lastShareTimes = [];
 
 var spawnPoolWorkers = function(){
 
@@ -241,6 +240,12 @@ var spawnPoolWorkers = function(){
 
     var poolWorkers = {};
 
+    var timeShareTracker = new TimeShareTracker({
+        poolConfigs: poolConfigs,
+        logger: logger,
+        redisMulti: function(commands, callback){ connection.multi(commands).exec(callback); }
+    });
+
     var createPoolWorker = function(forkId){
         var worker = cluster.fork({
             workerType: 'pool',
@@ -257,6 +262,18 @@ var spawnPoolWorkers = function(){
                 createPoolWorker(forkId);
             }, 2000);
         }).on('message', function(msg){
+            // TCASH (CHANGES POOL-5): a message the master can't handle is logged; it must not
+            // kill the master (and with it every pool worker).
+            try {
+                handlePoolWorkerMessage(msg);
+            } catch (e) {
+                logger.error('Master', 'PoolSpawner', 'Error handling a message from fork ' + forkId + ': ' +
+                    (e && e.stack || e));
+            }
+        });
+    };
+
+    var handlePoolWorkerMessage = function(msg){
             switch(msg.type){
                 case 'banIP':
                     Object.keys(cluster.workers).forEach(function(id) {
@@ -266,63 +283,10 @@ var spawnPoolWorkers = function(){
                     });
                     break;
                 case 'shareTrack':
-                    // pplnt time share tracking of workers
-                    if (msg.isValidShare && !msg.isValidBlock) {
-                        var now = Date.now();
-                        var lastShareTime = now;
-                        var lastStartTime = now;
-                        var workerAddress = msg.data.worker.split('.')[0];
-                        
-                        // if needed, initialize PPLNT objects for coin
-                        if (!_lastShareTimes[msg.coin]) {
-                            _lastShareTimes[msg.coin] = {};
-                        }
-                        if (!_lastStartTimes[msg.coin]) {
-                            _lastStartTimes[msg.coin] = {};
-                        }
-                        
-                        // did they just join in this round?
-                        if (!_lastShareTimes[msg.coin][workerAddress] || !_lastStartTimes[msg.coin][workerAddress]) {
-                            _lastShareTimes[msg.coin][workerAddress] = now;
-                            _lastStartTimes[msg.coin][workerAddress] = now;
-                            logger.debug('PPLNT', msg.coin, 'Thread '+msg.thread, workerAddress+' joined.');
-                        }
-                        // grab last times from memory objects
-                        if (_lastShareTimes[msg.coin][workerAddress] != null && _lastShareTimes[msg.coin][workerAddress] > 0) {
-                            lastShareTime = _lastShareTimes[msg.coin][workerAddress];
-                            lastStartTime = _lastStartTimes[msg.coin][workerAddress];
-                        }
-                        
-                        var redisCommands = [];
-                        
-                        // if its been less than 15 minutes since last share was submitted
-                        var timeChangeSec = roundTo(Math.max(now - lastShareTime, 0) / 1000, 4);
-                        //var timeChangeTotal = roundTo(Math.max(now - lastStartTime, 0) / 1000, 4);
-                        if (timeChangeSec < 900) {
-                            // loyal miner keeps mining :)
-                            redisCommands.push(['hincrbyfloat', msg.coin + ':shares:timesCurrent', workerAddress + "." + poolConfigs[msg.coin].poolId, timeChangeSec]);                            
-                            //logger.debug('PPLNT', msg.coin, 'Thread '+msg.thread, workerAddress+':{totalTimeSec:'+timeChangeTotal+', timeChangeSec:'+timeChangeSec+'}');
-                            connection.multi(redisCommands).exec(function(err, replies){
-                                if (err)
-                                    logger.error('PPLNT', msg.coin, 'Thread '+msg.thread, 'Error with time share processor call to redis ' + JSON.stringify(err));
-                            });
-                        } else {
-                            // they just re-joined the pool
-                            _lastStartTimes[workerAddress] = now;
-                            logger.debug('PPLNT', msg.coin, 'Thread '+msg.thread, workerAddress+' re-joined.');
-                        }
-                        
-                        // track last time share
-                        _lastShareTimes[msg.coin][workerAddress] = now;
-                    }
-                    if (msg.isValidBlock) {
-                        // reset pplnt share times for next round
-                        _lastShareTimes[msg.coin] = {};
-                        _lastStartTimes[msg.coin] = {};
-                    }
+                    // TCASH (CHANGES POOL-5, audit FC-04): see libs/timeShareTracker.js.
+                    timeShareTracker.handle(msg);
                     break;
             }
-        });
     };
 
     var i = 0;
@@ -342,6 +306,11 @@ var startCliListener = function(){
 
     var cliPort = portalConfig.cliPort;
     var cliServer = portalConfig.cliServer || "127.0.0.1";
+    // TCASH (CHANGES POOL-9): cliPort 0 (or false) turns the unauthenticated CLI port off.
+    if (cliPort === 0 || cliPort === false) {
+        logger.debug('Master', 'CLI', 'CLI listener disabled (cliPort 0)');
+        return;
+    }
 
     var listener = new CliListener(cliServer, cliPort);
     listener.on('log', function(text){

@@ -1068,6 +1068,7 @@ pub async fn test_mining_rpcs<State, ReadState>(
         // TODO: Use default field values when optional features are enabled in tests #8183
         internal_miner: true,
         internal_miner_threads: 1,
+        tcash_testnet_solo_bootstrap: false,
     };
 
     // nu5 block height

@@ -62,6 +62,53 @@ fn check(
     }
 }
 
+/// The `peers` check. Without peers the node can't sync, and its miner (solo mining) waits and
+/// mines nothing: a node mining alone would mine a chain of its own (PLAN P61 (2), CHANGES
+/// T10a), and `mine start` refuses (`no_peers`).
+fn peers_check(n: Network, peers: u64, solo_mining: bool) -> Check {
+    use CheckStatus::*;
+    const FIX: &str = "check the internet connection and that outgoing port 18533 is allowed";
+    match (n, peers, solo_mining) {
+        (Network::Regtest, _, _) => check("peers", Skip, "Regtest has no peers", None),
+        (Network::Testnet | Network::Mainnet, 0, false) => {
+            check("peers", Warn, "no peers", Some(FIX))
+        }
+        (Network::Testnet | Network::Mainnet, 0, true) => check(
+            "peers",
+            Warn,
+            "no peers: the miner waits for peers and mines nothing until the node has synced with the network (mining alone would mine a chain of its own)",
+            Some(FIX),
+        ),
+        (Network::Testnet | Network::Mainnet, k, _) => {
+            check("peers", Ok, format!("{k} peers"), None)
+        }
+    }
+}
+
+/// The `ports` check for the local ports another program holds (`busy`), when the node is
+/// stopped. Its `fix` is a `config.toml` snippet moving them to free ports (CLI UX1-4).
+fn ports_check(
+    config: &Config,
+    busy: &[(crate::config::PortSetting, u16)],
+    config_file: &str,
+) -> Check {
+    if busy.is_empty() {
+        return check("ports", CheckStatus::Ok, "the node's ports are free", None);
+    }
+    check(
+        "ports",
+        CheckStatus::Fail,
+        format!(
+            "in use by another program: {}",
+            busy.iter()
+                .map(|(s, port)| format!("{} {port}", s.label()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Some(&config.busy_ports_fix(busy, config_file)),
+    )
+}
+
 /// Every check, in order. Never fails: a check that can't run is a failed check.
 pub fn doctor(home: &Home, config: &Config) -> Vec<Check> {
     use CheckStatus::*;
@@ -122,6 +169,7 @@ pub fn doctor(home: &Home, config: &Config) -> Vec<Check> {
             Some(&install::install_hint()),
         )),
     }
+    out.extend(release_keys_check(config));
     if config.mining.enabled && config.mining.backend == MiningBackend::Pool {
         let m = pool::process(home, n);
         out.push(match mining::pool_miner_ready(home, config) {
@@ -178,28 +226,19 @@ pub fn doctor(home: &Home, config: &Config) -> Vec<Check> {
 
     // Node: process, ports, sync, peers, clock.
     let s = node::status(home, config);
-    let p = config.ports();
     if !s.process.running {
-        let busy: Vec<String> = [
-            ("RPC", p.rpc),
-            ("indexer", p.indexer),
-            ("P2P", p.p2p),
-            ("wallet RPC", p.wallet_rpc),
-        ]
-        .iter()
-        .filter(|(_, port)| std::net::TcpListener::bind(("127.0.0.1", *port)).is_err())
-        .map(|(w, port)| format!("{w} {port}"))
-        .collect();
-        out.push(if busy.is_empty() {
-            check("ports", Ok, "the node's ports are free", None)
-        } else {
-            check(
-                "ports",
-                Fail,
-                format!("in use by another program: {}", busy.join(", ")),
-                Some("stop it, or change the ports in config.toml"),
-            )
-        });
+        use crate::config::PortSetting;
+        let busy = config.busy_ports(&[
+            PortSetting::NodeRpc,
+            PortSetting::NodeIndexer,
+            PortSetting::NodeP2p,
+            PortSetting::WalletRpc,
+        ]);
+        out.push(ports_check(
+            config,
+            &busy,
+            &home.config_file().display().to_string(),
+        ));
         out.push(check(
             "node",
             Warn,
@@ -242,8 +281,7 @@ pub fn doctor(home: &Home, config: &Config) -> Vec<Check> {
             )
         });
         // The same test as `status`'s `sync` (one definition: [`sync_state`]).
-        let (wallet, balance_ready) = wallet_sync(home, config);
-        let sync = sync_state(n, &s, wallet, balance_ready);
+        let sync = sync_of(home, config, &s);
         out.push(if sync.synced {
             check("sync", Ok, sync.describe(), None)
         } else {
@@ -257,16 +295,8 @@ pub fn doctor(home: &Home, config: &Config) -> Vec<Check> {
                 )),
             )
         });
-        out.push(match (n, s.peers.unwrap_or(0)) {
-            (Network::Regtest, _) => check("peers", Skip, "Regtest has no peers", None),
-            (_, 0) => check(
-                "peers",
-                Warn,
-                "no peers",
-                Some("check the internet connection and that outgoing port 18533 is allowed"),
-            ),
-            (_, k) => check("peers", Ok, format!("{k} peers"), None),
-        });
+        let solo_mining = config.mining.enabled && config.mining.backend == MiningBackend::Solo;
+        out.push(peers_check(n, s.peers.unwrap_or(0), solo_mining));
         let now = crate::now();
         out.push(match s.tip_time {
             Some(t) if t > now + CLOCK_SKEW_LIMIT_SECS => check(
@@ -331,6 +361,13 @@ pub fn doctor(home: &Home, config: &Config) -> Vec<Check> {
                     ),
                 },
                 // PLAN P58: a reminder, never a gate (the wallet works without it).
+                // CLI UX1-5: an exported phrase only needs its offline backup confirmed.
+                (None, _) if !state.phrase_files.is_empty() => check(
+                    "wallet_backup",
+                    Warn,
+                    state.backup_reminder().unwrap_or_default(),
+                    Some(&wallet::backup_hint()),
+                ),
                 (None, _) => check(
                     "wallet_backup",
                     Warn,
@@ -525,6 +562,42 @@ pub struct Status {
     pub sync: SyncState,
 }
 
+/// `release_keys`, only when `config.toml` lists extra release signing keys
+/// (`release.trusted_public_keys`, audit T6): a warning, since someone (or an instructed agent)
+/// added keys that a test build of `tcash` would trust for `install` and `update`. A release
+/// build ignores them ([`install::CONFIG_KEYS_TRUSTED`]) and says so.
+fn release_keys_check(config: &Config) -> Option<Check> {
+    release_keys_check_with(config, install::CONFIG_KEYS_TRUSTED)
+}
+
+fn release_keys_check_with(config: &Config, trusted: bool) -> Option<Check> {
+    let n = config.release.trusted_public_keys.len();
+    if n == 0 {
+        return None;
+    }
+    let keys = if n == 1 { "key" } else { "keys" };
+    let message = if trusted {
+        format!(
+            "config.toml lists {n} extra release signing {keys} (release.trusted_public_keys), trusted by this test build for install and update: binaries signed with {} would be installed as verified",
+            if n == 1 { "it" } else { "them" }
+        )
+    } else {
+        format!(
+            "config.toml lists {n} extra release signing {keys} (release.trusted_public_keys); this tcash ignores {} and trusts only its built-in release key, but nobody should have added {}",
+            if n == 1 { "it" } else { "them" },
+            if n == 1 { "it" } else { "them" }
+        )
+    };
+    Some(check(
+        "release_keys",
+        CheckStatus::Warn,
+        message,
+        Some(
+            "remove release.trusted_public_keys from ~/.tcash/config.toml, and find out who added it",
+        ),
+    ))
+}
+
 /// `binaries` for intact local builds (`install --from-dir`, not signature-verified). Until a
 /// release key exists (PLAN P32) local builds are the only way to install, so they are `ok`
 /// rather than a warning nobody can act on (agent trial 2); once a signed release can be
@@ -615,8 +688,9 @@ pub struct SyncState {
     /// Both: the node, and the wallet if there is one.
     pub synced: bool,
     /// The node: RPC answers, its tip is within [`SYNCED_WITHIN_BLOCKS`] of zebrad's estimate of
-    /// the network's height, (but on Regtest) it has peers, and its mempool isn't disabled, so it
-    /// takes transactions. See [`node_synced`].
+    /// the network's height (within [`LATE_BLOCK_WITHIN_BLOCKS`] once zebrad's mempool is
+    /// active), (but on Regtest) it has peers, and its mempool isn't disabled, so it takes
+    /// transactions. See [`node_synced`].
     pub node_synced: bool,
     /// Whether zebrad's mempool is active ([`node::mempool_active`]; `null` when the node didn't
     /// say). zebrad opens it about 30 s after the height rule says synced.
@@ -633,24 +707,91 @@ pub struct SyncState {
     /// reports the tip a few seconds before its balance queries answer). `null` when there is no
     /// wallet or account yet, or it didn't say; `false` keeps `synced` false.
     pub balance_ready: Option<bool>,
+    /// Whether the wallet is recovering a restored phrase's history (audit T1;
+    /// [`wallet::WalletState::recovering`]): it scans the chain from its start, and `true` keeps
+    /// `synced` false. `null` when there is no wallet or it didn't say.
+    pub wallet_recovering: Option<bool>,
+    /// Whether the wallet has its account yet (`tcash init` makes the wallet; `mine start` or
+    /// `wallet address` makes the account once the node is synced). A wallet that answers but
+    /// has no account has nothing to scan, so it doesn't keep `synced` false (CLI UX1-6).
+    /// `null` when there is no wallet.
+    pub wallet_has_account: Option<bool>,
+    /// Whether the wallet answered `getwalletstatus` (internal; not in JSON).
+    #[serde(skip)]
+    pub wallet_answers: bool,
 }
 
 impl SyncState {
+    /// With whether the wallet has its account ([`SyncState::wallet_has_account`]). A wallet that
+    /// answers (it reports the node's tip) but has no account and no scanned height has nothing to
+    /// scan: it counts as caught up, so `status --wait synced` works right after `tcash init`.
+    /// A wallet that doesn't answer still keeps `synced` false.
+    pub fn with_account(mut self, has_account: Option<bool>) -> Self {
+        self.wallet_has_account = has_account;
+        if has_account == Some(false)
+            && self.wallet_synced == Some(false)
+            && self.wallet_height.is_none()
+            && self.wallet_answers
+        {
+            self.wallet_synced = Some(true);
+            self.synced = self.node_synced && self.balance_ready != Some(false);
+        }
+        self
+    }
+
+    /// With whether the wallet is recovering ([`SyncState::wallet_recovering`]).
+    pub fn with_recovering(mut self, recovering: Option<bool>) -> Self {
+        self.wallet_recovering = recovering;
+        if recovering == Some(true) {
+            self.synced = false;
+        }
+        self
+    }
+
+    /// Whether the node has caught up and the wallet has scanned up to its tip and answers its
+    /// balance: a recovering wallet that is so is caught up ([`wallet::observe_recovery`]).
+    pub fn wallet_caught_up(&self) -> bool {
+        self.node_synced && self.wallet_synced == Some(true) && self.balance_ready != Some(false)
+    }
+
     /// In words: "node and wallet synced", or how far the node and wallet are.
     pub fn describe(&self) -> String {
         let h = |x: Option<u64>| x.map(|h| h.to_string()).unwrap_or("?".into());
+        let behind = match (self.node_height, self.estimated_height) {
+            (Some(b), Some(e)) => e.saturating_sub(b),
+            _ => 0,
+        };
+        // Synced by the late-block rule (audit S14): say why the estimate is ahead.
+        let late = if self.node_synced && behind > SYNCED_WITHIN_BLOCKS {
+            format!(
+                " (the network's next block is late: zebrad's estimate is {behind} blocks ahead)"
+            )
+        } else {
+            String::new()
+        };
         if self.synced {
             return match self.wallet_synced {
-                Some(_) => format!("node and wallet synced at {}", h(self.node_height)),
-                None => format!("node synced at {}", h(self.node_height)),
+                Some(_) if self.wallet_has_account == Some(false) => format!(
+                    "node synced at {}{late}; wallet ready, no account yet (`tcash mine start` or `tcash wallet address` creates it)",
+                    h(self.node_height)
+                ),
+                Some(_) => format!("node and wallet synced at {}{late}", h(self.node_height)),
+                None => format!("node synced at {}{late}", h(self.node_height)),
             };
         }
         let node = if self.node_synced {
-            format!("node synced at {}", h(self.node_height))
+            format!("node synced at {}{late}", h(self.node_height))
         } else if self.mempool_active == Some(false) && node_height_synced(self) {
             format!(
                 "node at {}, finishing sync (not taking transactions yet)",
                 h(self.node_height)
+            )
+        } else if self.mempool_active == Some(true) && behind > LATE_BLOCK_WITHIN_BLOCKS {
+            // zebrad found its tip this run, and now has no block for a long time.
+            format!(
+                "node at {}, {behind} blocks below zebrad's estimate of about {}: no new block for a long time (catching up after a pause, cut off from the network, or the network has stalled)",
+                h(self.node_height),
+                h(self.estimated_height)
             )
         } else {
             format!(
@@ -659,11 +800,29 @@ impl SyncState {
                 h(self.estimated_height)
             )
         };
+        if self.wallet_recovering == Some(true) {
+            let scanned = match (self.wallet_synced, self.wallet_height) {
+                (Some(true), _) if self.wallet_caught_up() => {
+                    "caught up, checking for more post-quantum addresses".to_string()
+                }
+                (_, Some(w)) => format!("{w} of {}", h(self.node_height)),
+                (_, None) => format!("scanning from the chain's start to {}", h(self.node_height)),
+            };
+            return format!("{node}; wallet recovering the restored wallet's history: {scanned}");
+        }
+        if self.wallet_has_account == Some(false) && self.wallet_synced == Some(true) {
+            return format!(
+                "{node}; wallet ready, no account yet (`tcash mine start` or `tcash wallet address` creates it)"
+            );
+        }
         match (self.wallet_synced, self.wallet_height) {
             (Some(true), _) if self.balance_ready == Some(false) => {
                 format!("{node}; wallet loading its balance")
             }
             (None | Some(true), _) => node,
+            (Some(false), None) if self.wallet_has_account == Some(true) => {
+                format!("{node}; wallet starting its scan")
+            }
             (Some(false), None) => format!("{node}; wallet not answering yet"),
             (Some(false), Some(_)) => format!(
                 "{node}; wallet syncing: {} of {}",
@@ -674,6 +833,29 @@ impl SyncState {
     }
 }
 
+/// One progress line for people while a command waits for sync (`mine start`, `status --wait
+/// synced`; CLI UX1): how far the node and the wallet are ([`SyncState::describe`]: the node's
+/// height against zebrad's estimate, the wallet's scanned height, a recovery) and the node's
+/// peers (not on Regtest, which has none).
+pub fn progress_line(n: Network, node: &node::NodeStatus, s: &SyncState) -> String {
+    let peers = match (n, node.peers) {
+        (Network::Regtest, _) => String::new(),
+        (Network::Testnet | Network::Mainnet, Some(1)) => "; 1 peer".into(),
+        (Network::Testnet | Network::Mainnet, Some(k)) => format!("; {k} peers"),
+        (Network::Testnet | Network::Mainnet, None) => "; peers unknown".into(),
+    };
+    format!("{}{peers}", s.describe())
+}
+
+/// `status --wait synced`'s progress line for people (CLI UX1-3), after `waited` seconds:
+/// [`progress_line`] (node height against the estimate, the wallet's scan or recovery, peers).
+pub fn wait_line(waited: u64, n: Network, node: &node::NodeStatus, s: &SyncState) -> String {
+    format!(
+        "waiting for sync ({waited} s): {}",
+        progress_line(n, node, s)
+    )
+}
+
 /// How many blocks the node's tip may be below zebrad's estimate of the network's height while
 /// the node still counts as synced. zebrad estimates the height from the tip's time and the
 /// target spacing, so the estimate runs ahead whenever the next block is late: 10 blocks is
@@ -681,21 +863,41 @@ impl SyncState {
 /// blocks), while a node that is really behind is usually far more than 10 blocks behind.
 pub const SYNCED_WITHIN_BLOCKS: u64 = 10;
 
+/// How many blocks the tip may be below zebrad's estimate while the node still counts as synced
+/// **once zebrad's mempool is active** (audit S14). zebrad (TCASH networks) opens its mempool
+/// only when its own peer-based sync status says it is close to the network's tip, so an active
+/// mempool with peers means zebrad found its tip from its peers this run, and an estimate that
+/// is ahead means the next block is late, not that the node is behind. A chance gap of 10
+/// blocks (250 s on the Testnet) comes about weekly and made `status --wait synced` fail; a gap
+/// of 60 blocks (25 minutes at the Testnet's spacing) never comes by chance (e^-60), and at a
+/// sixth of the expected hash rate only about once in 22,000 blocks (e^-10). The bound stays because
+/// zebrad never closes an active mempool: a node woken after a long sleep, or cut off from the
+/// network, keeps it active while it is behind. Neither `getpeerinfo` (no `startingheight` in
+/// zebrad) nor any other RPC reports how far the peers are, which would be the better check.
+pub const LATE_BLOCK_WITHIN_BLOCKS: u64 = 60;
+
 /// Whether the node has caught up with the network: RPC answers, its tip is at most
-/// [`SYNCED_WITHIN_BLOCKS`] below zebrad's estimate of the network's height, (but on Regtest,
-/// which has no network and whose estimate means nothing) it has a peer, and its mempool isn't
-/// disabled (FR1): zebrad opens the mempool only once its own sync heuristic says it reached
-/// the tip, up to about 30 s after the height rule, and a payment sent before fails. A node that
-/// doesn't say whether its mempool is active isn't held back by it.
+/// [`SYNCED_WITHIN_BLOCKS`] below zebrad's estimate of the network's height (at most
+/// [`LATE_BLOCK_WITHIN_BLOCKS`] when zebrad's mempool is active: a late block, audit S14), (but
+/// on Regtest, which has no network and whose estimate means nothing) it has a peer (audit T10:
+/// `status --wait synced` implies one), and its mempool isn't disabled (FR1): zebrad opens the
+/// mempool only once its own sync heuristic says it reached the tip, up to about 30 s after the
+/// height rule, and a payment sent before fails. A node that doesn't say whether its mempool is
+/// active isn't held back by it, but gets only the 10-block rule.
 pub fn node_synced(n: Network, node: &node::NodeStatus) -> bool {
     node.rpc_ok
         && node.mempool_active != Some(false)
         && match n {
             Network::Regtest => true,
             Network::Testnet | Network::Mainnet => {
+                let within = if node.mempool_active == Some(true) {
+                    LATE_BLOCK_WITHIN_BLOCKS
+                } else {
+                    SYNCED_WITHIN_BLOCKS
+                };
                 node.peers.unwrap_or(0) > 0
                     && match (node.blocks, node.estimated_height) {
-                        (Some(b), Some(e)) => e.saturating_sub(b) <= SYNCED_WITHIN_BLOCKS,
+                        (Some(b), Some(e)) => e.saturating_sub(b) <= within,
                         _ => false,
                     }
             }
@@ -736,6 +938,9 @@ pub fn sync_state(
         wallet_synced,
         wallet_height,
         balance_ready,
+        wallet_recovering: None,
+        wallet_has_account: None,
+        wallet_answers: matches!(wallet, Some(Some(_))),
     }
 }
 
@@ -758,11 +963,22 @@ fn wallet_sync(
 
 /// The sync state now (cheap: a few RPC calls to the node, at most two to the wallet).
 pub fn sync_now(home: &Home, config: &Config) -> (node::NodeStatus, SyncState) {
-    let n = config.network;
     let s = node::status(home, config);
-    let (wallet, balance_ready) = wallet_sync(home, config);
-    let sync = sync_state(n, &s, wallet, balance_ready);
+    let sync = sync_of(home, config, &s);
     (s, sync)
+}
+
+/// The sync state for the node's status `s`, with the wallet's ([`sync_state`]); a restored
+/// wallet recovering its history (audit T1) is not synced until that is over.
+fn sync_of(home: &Home, config: &Config, s: &node::NodeStatus) -> SyncState {
+    let n = config.network;
+    let (wallet, balance_ready) = wallet_sync(home, config);
+    let has_wallet = wallet.is_some();
+    let has_account = has_wallet
+        .then(|| wallet::WalletState::load(home, n).is_ok_and(|w| w.account_uuid.is_some()));
+    let sync = sync_state(n, s, wallet, balance_ready).with_account(has_account);
+    let recovering = has_wallet.then(|| wallet::observe_recovery(home, n, sync.wallet_caught_up()));
+    sync.with_recovering(recovering)
 }
 
 /// Waits until the node and wallet are synced ([`SyncState::synced`]), polling every `every`,
@@ -774,7 +990,7 @@ pub fn wait_synced(
     config: &Config,
     timeout: std::time::Duration,
     every: std::time::Duration,
-    mut progress: impl FnMut(&SyncState),
+    mut progress: impl FnMut(&node::NodeStatus, &SyncState),
 ) -> Result<(SyncState, bool)> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -788,14 +1004,14 @@ pub fn wait_synced(
             )
             .hint(format!("run: {}", names::cmd("node start"))));
         }
-        let (_, s) = sync_now(home, config);
+        let (ns, s) = sync_now(home, config);
         if s.synced {
             return Ok((s, true));
         }
         if std::time::Instant::now() >= deadline {
             return Ok((s, false));
         }
-        progress(&s);
+        progress(&ns, &s);
         std::thread::sleep(
             every.min(deadline.saturating_duration_since(std::time::Instant::now())),
         );
@@ -811,6 +1027,10 @@ pub struct WalletSummary {
     pub running: bool,
     /// Whether the phrase's backup is confirmed.
     pub backup_confirmed: bool,
+    /// The files `wallet backup --to-file` exported the recovery phrase into that still exist
+    /// (CLI UX1-5; absolute paths, empty when none): with `backup_confirmed` false, the phrase
+    /// was exported and only its offline backup isn't confirmed yet.
+    pub backup_exported_to: Vec<String>,
     /// Its balance, when it runs and can tell.
     pub balance: Option<wallet::Balance>,
 }
@@ -836,6 +1056,7 @@ pub fn status(home: &Home, config: &Config) -> Status {
             exists,
             running,
             backup_confirmed: state.backup_confirmed_at.is_some(),
+            backup_exported_to: state.phrase_files_left(),
             // Read-only: never creates the account or restarts the wallet (audit FC-31 (e)).
             balance: if running {
                 wallet::balance_if_account(home, config).ok().flatten()
@@ -871,6 +1092,110 @@ mod tests {
             tip_hash: None,
             mempool_active: Some(true),
         }
+    }
+
+    /// Audit T1: a restored wallet recovering its history is not synced, even at the tip, and
+    /// says so.
+    #[test]
+    fn a_recovering_wallet_is_not_synced() {
+        let t = Network::Testnet;
+        let scanning = sync_state(
+            t,
+            &node(true, 1167, 3),
+            Some(Some((None, Some(1167)))),
+            None,
+        );
+        let s = scanning.clone().with_recovering(Some(true));
+        assert!(!s.synced && !s.wallet_caught_up());
+        assert_eq!(
+            s.describe(),
+            "node synced at 1167; wallet recovering the restored wallet's history: scanning from the chain's start to 1167"
+        );
+        let s = sync_state(
+            t,
+            &node(true, 1167, 3),
+            Some(Some((Some(900), Some(1167)))),
+            None,
+        )
+        .with_recovering(Some(true));
+        assert!(
+            s.describe().ends_with("history: 900 of 1167"),
+            "{}",
+            s.describe()
+        );
+        let at_tip = sync_state(
+            t,
+            &node(true, 1167, 3),
+            Some(Some((Some(1167), Some(1167)))),
+            Some(true),
+        );
+        assert!(at_tip.synced && at_tip.wallet_caught_up());
+        let s = at_tip.clone().with_recovering(Some(true));
+        assert!(!s.synced && s.wallet_caught_up());
+        assert!(
+            s.describe()
+                .ends_with("caught up, checking for more post-quantum addresses")
+        );
+        // Over (or never restored): as before.
+        let s = at_tip.with_recovering(Some(false));
+        assert!(s.synced && s.wallet_recovering == Some(false));
+        assert!(!scanning.with_recovering(None).synced);
+    }
+
+    /// CLI UX1-6: right after `tcash init` the wallet has no account (`mine start` or `wallet
+    /// address` makes it), answers with the node's tip and no scanned height. It has nothing to
+    /// scan, so `status --wait synced` succeeds once the node is synced; "not answering" is only
+    /// for a wallet that doesn't answer.
+    #[test]
+    fn a_wallet_without_an_account_does_not_hold_up_synced() {
+        let t = Network::Testnet;
+        let no_account = sync_state(
+            t,
+            &node(true, 1168, 3),
+            Some(Some((None, Some(1167)))),
+            None,
+        )
+        .with_account(Some(false));
+        assert!(no_account.synced && no_account.wallet_synced == Some(true));
+        assert_eq!(
+            no_account.describe(),
+            "node synced at 1167; wallet ready, no account yet (`tcash mine start` or `tcash wallet address` creates it)"
+        );
+        // Still needs the node.
+        let syncing = sync_state(t, &node(true, 2000, 3), Some(Some((None, Some(900)))), None)
+            .with_account(Some(false));
+        assert!(!syncing.synced);
+        assert!(syncing.describe().ends_with(
+            "; wallet ready, no account yet (`tcash mine start` or `tcash wallet address` creates it)"
+        ), "{}", syncing.describe());
+        // A wallet that doesn't answer is still not synced, and says so.
+        let silent =
+            sync_state(t, &node(true, 1168, 3), Some(None), None).with_account(Some(false));
+        assert!(!silent.synced);
+        assert_eq!(
+            silent.describe(),
+            "node synced at 1167; wallet not answering yet"
+        );
+        // An account that hasn't scanned anything yet: starting its scan, not synced.
+        let starting = sync_state(
+            t,
+            &node(true, 1168, 3),
+            Some(Some((None, Some(1167)))),
+            None,
+        )
+        .with_account(Some(true));
+        assert!(!starting.synced);
+        assert_eq!(
+            starting.describe(),
+            "node synced at 1167; wallet starting its scan"
+        );
+        // `wallet_answers` stays out of JSON.
+        assert!(
+            serde_json::to_value(&no_account)
+                .unwrap()
+                .get("wallet_answers")
+                .is_none()
+        );
     }
 
     #[test]
@@ -913,9 +1238,82 @@ mod tests {
         assert!(!sync_state(t, &node(true, 1167, 0), None, None).node_synced);
         assert!(sync_state(Network::Regtest, &node(true, 5000, 0), None, None).node_synced);
         assert!(!sync_state(t, &node(false, 1167, 3), None, None).node_synced);
+        // A node still syncing has its mempool disabled.
+        let syncing = node::NodeStatus {
+            mempool_active: Some(false),
+            ..node(true, 2000, 3)
+        };
         assert_eq!(
-            sync_state(t, &node(true, 2000, 3), None, None).describe(),
+            sync_state(t, &syncing, None, None).describe(),
             "node syncing: 1167 of about 2000"
+        );
+    }
+
+    /// PLAN P61 (2): without peers, doctor says that the solo miner waits and why.
+    #[test]
+    fn no_peers_explains_that_the_miner_waits() {
+        let c = peers_check(Network::Testnet, 0, true);
+        assert_eq!(c.status, CheckStatus::Warn);
+        assert!(
+            c.message.contains("the miner waits for peers"),
+            "{}",
+            c.message
+        );
+        assert!(c.fix.unwrap().contains("18533"));
+        let c = peers_check(Network::Testnet, 0, false);
+        assert_eq!(
+            (c.status, c.message.as_str()),
+            (CheckStatus::Warn, "no peers")
+        );
+        let c = peers_check(Network::Testnet, 3, true);
+        assert_eq!((c.status, c.message.as_str()), (CheckStatus::Ok, "3 peers"));
+        assert_eq!(
+            peers_check(Network::Regtest, 0, true).status,
+            CheckStatus::Skip
+        );
+    }
+
+    /// Audit T6: extra release keys in `config.toml` warn, saying whether this build trusts
+    /// them; none, no check.
+    #[test]
+    fn extra_release_keys_in_the_config_warn() {
+        let mut c = Config::new(Network::Testnet);
+        assert!(release_keys_check(&c).is_none());
+        c.release.library_public_keys = vec!["RWQ…".into()];
+        assert!(release_keys_check(&c).is_none());
+        c.release.trusted_public_keys = vec!["RWQa".into(), "RWQb".into()];
+        let ignored = release_keys_check_with(&c, false).unwrap();
+        assert_eq!(
+            (ignored.id, ignored.status),
+            ("release_keys", CheckStatus::Warn)
+        );
+        assert_eq!(
+            ignored.message,
+            "config.toml lists 2 extra release signing keys (release.trusted_public_keys); this tcash ignores them and trusts only its built-in release key, but nobody should have added them"
+        );
+        assert_eq!(
+            ignored.fix.as_deref(),
+            Some(
+                "remove release.trusted_public_keys from ~/.tcash/config.toml, and find out who added it"
+            )
+        );
+        c.release.trusted_public_keys.pop();
+        let trusted = release_keys_check_with(&c, true).unwrap();
+        assert_eq!(trusted.status, CheckStatus::Warn);
+        assert!(
+            trusted
+                .message
+                .starts_with("config.toml lists 1 extra release signing key (")
+                && trusted.message.contains("trusted by this test build"),
+            "{}",
+            trusted.message
+        );
+        // The real check matches this build.
+        assert_eq!(
+            release_keys_check(&c).unwrap().message,
+            release_keys_check_with(&c, install::CONFIG_KEYS_TRUSTED)
+                .unwrap()
+                .message
         );
     }
 
@@ -942,17 +1340,78 @@ mod tests {
         // estimate, which runs ahead while the next block is late) while `status` said synced.
         // Both now use `node_synced`: up to 10 blocks below the estimate is synced.
         let t = Network::Testnet;
-        assert!(node_synced(t, &node(true, 1167 + SYNCED_WITHIN_BLOCKS, 3)));
-        assert!(!node_synced(
-            t,
-            &node(true, 1167 + SYNCED_WITHIN_BLOCKS + 1, 3)
-        ));
+        // A node that doesn't say whether its mempool is active: the 10-block rule alone.
+        let quiet = |estimated: u64| node::NodeStatus {
+            mempool_active: None,
+            ..node(true, estimated, 3)
+        };
+        assert!(node_synced(t, &quiet(1167 + SYNCED_WITHIN_BLOCKS)));
+        assert!(!node_synced(t, &quiet(1167 + SYNCED_WITHIN_BLOCKS + 1)));
         // An estimate below the tip (a clock behind) counts as synced.
         assert!(node_synced(t, &node(true, 1000, 3)));
         // No estimate: not synced.
         let mut n = node(true, 1167, 3);
         n.estimated_height = None;
         assert!(!node_synced(t, &n));
+    }
+
+    /// Audit S14: a late block (zebrad's clock-based estimate runs ahead of the tip) doesn't make
+    /// a node with peers and an active mempool "not synced": a 250 s gap at 25 s spacing (11
+    /// blocks, about weekly) used to fail `status --wait synced`. Peers stay required (audit
+    /// T10), a node whose mempool isn't active gets only the 10-block rule, the gap is bounded,
+    /// and a recovering wallet (audit T1) still keeps `synced` false.
+    #[test]
+    fn audit_s14_a_late_block_is_not_falling_behind() {
+        let t = Network::Testnet;
+        let gap = |blocks: u64| node(true, 1167 + blocks, 3);
+        for blocks in [11, 20, LATE_BLOCK_WITHIN_BLOCKS] {
+            assert!(node_synced(t, &gap(blocks)), "{blocks}");
+        }
+        assert!(!node_synced(t, &gap(LATE_BLOCK_WITHIN_BLOCKS + 1)));
+        // Without a peer: never (T10), however recent the tip.
+        for blocks in [0, 11] {
+            let n = node::NodeStatus {
+                peers: Some(0),
+                ..gap(blocks)
+            };
+            assert!(!node_synced(t, &n));
+            let n = node::NodeStatus { peers: None, ..n };
+            assert!(!node_synced(t, &n));
+        }
+        // zebrad's mempool not active (still syncing this run) or not saying: 10 blocks.
+        for mempool in [Some(false), None] {
+            let n = node::NodeStatus {
+                mempool_active: mempool,
+                ..gap(11)
+            };
+            assert!(!node_synced(t, &n), "{mempool:?}");
+        }
+        // Mainnet alike; Regtest as before.
+        assert!(node_synced(Network::Mainnet, &gap(30)));
+        assert!(node_synced(Network::Regtest, &node(true, 5000, 0)));
+
+        // `status`'s sync: synced, and it says why the estimate is ahead.
+        let s = sync_state(t, &gap(11), Some(Some((Some(1167), Some(1167)))), None);
+        assert!(s.synced && s.node_synced);
+        assert_eq!(
+            s.describe(),
+            "node and wallet synced at 1167 (the network's next block is late: zebrad's estimate is 11 blocks ahead)"
+        );
+        // A restored wallet recovering its history: still not synced.
+        let r = s.clone().with_recovering(Some(true));
+        assert!(!r.synced && r.node_synced);
+        assert!(
+            r.describe().contains("wallet recovering"),
+            "{}",
+            r.describe()
+        );
+        // Too long without a block: not synced, and it says what that can mean.
+        let s = sync_state(t, &gap(100), None, None);
+        assert!(!s.synced);
+        assert_eq!(
+            s.describe(),
+            "node at 1167, 100 blocks below zebrad's estimate of about 1267: no new block for a long time (catching up after a pause, cut off from the network, or the network has stalled)"
+        );
     }
 
     /// FR1 (Linux first run): after a resync, `status --wait synced` said synced and `wallet
@@ -1007,6 +1466,39 @@ mod tests {
         assert!(sync_state(t, &n, w, None).synced);
     }
 
+    /// CLI UX1-3: `status --wait synced`'s progress line has the node's height against the
+    /// estimate, the wallet's scan (or recovery) and the peers.
+    #[test]
+    fn ux1_the_wait_line_says_how_far_and_the_peers() {
+        // A syncing zebrad has its mempool disabled.
+        let mut n = node(true, 1500, 3);
+        n.mempool_active = Some(false);
+        let s = sync_state(
+            Network::Testnet,
+            &n,
+            Some(Some((Some(1000), Some(1167)))),
+            None,
+        );
+        assert_eq!(
+            wait_line(20, Network::Testnet, &n, &s),
+            "waiting for sync (20 s): node syncing: 1167 of about 1500; wallet syncing: 1000 of 1167; 3 peers"
+        );
+        let s = s.with_recovering(Some(true));
+        assert_eq!(
+            wait_line(30, Network::Testnet, &node(true, 1500, 1), &s),
+            "waiting for sync (30 s): node syncing: 1167 of about 1500; wallet recovering the restored wallet's history: 1000 of 1167; 1 peer"
+        );
+        // Regtest has no peers to count; a node that doesn't say: unknown.
+        let mut r = node(true, 1167, 0);
+        let s = sync_state(Network::Regtest, &r, None, None);
+        assert_eq!(
+            wait_line(0, Network::Regtest, &r, &s),
+            "waiting for sync (0 s): node synced at 1167"
+        );
+        r.peers = None;
+        assert!(wait_line(0, Network::Testnet, &r, &s).ends_with("; peers unknown"));
+    }
+
     #[test]
     fn waiting_for_a_stopped_node_fails_at_once() {
         let d = tempfile::tempdir().unwrap();
@@ -1018,7 +1510,7 @@ mod tests {
             &c,
             std::time::Duration::from_secs(60),
             std::time::Duration::from_secs(1),
-            |_| panic!("no progress without a node"),
+            |_, _| panic!("no progress without a node"),
         )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::NotRunning);

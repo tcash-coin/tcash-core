@@ -1559,108 +1559,336 @@ pub(super) async fn verify_and_broadcast_transactions<C: Chain, FeeRuleT, NoteRe
     txids: Vec<TxId>,
 ) -> RpcResult<SendResult> {
     let params = *wallet.params();
-    let expected_payments = proposed_transparent_payments(&params, proposal)?;
-    let expected_pq3 = proposed_pq3_payments(&params, proposal);
+    // TCASH audit S1: the transactions are already stored (`create_proposed_transactions` stores
+    // each one as it is built), and the wallet hands its stored, unmined transactions to the node
+    // again at each new block (WR1). A transaction refused by any check below is therefore marked
+    // failed, as if it had expired, so it is never sent and its inputs are released.
+    let verified = (|| -> RpcResult<Vec<_>> {
+        let expected_payments = proposed_transparent_payments(&params, proposal)?;
+        let expected_pq3 = proposed_pq3_payments(&params, proposal);
 
-    // The builder creates one transaction per proposal step, in step order.
-    if txids.len() != expected_payments.len() {
-        return Err(LegacyCode::Wallet.with_static(
-            "Internal error: built transaction count does not match proposal step count.",
-        ));
-    }
-
-    let mut transactions = Vec::with_capacity(txids.len());
-    for ((txid, expected), expected_pq3) in txids.iter().zip(expected_payments).zip(expected_pq3) {
-        let tx = wallet
-            .get_transaction(*txid)
-            .map_err(|e| {
-                LegacyCode::Database.with_message(format!("Failed to get transaction: {e}"))
-            })?
-            .ok_or_else(|| {
-                LegacyCode::Wallet
-                    .with_message(format!("Wallet does not contain transaction {txid}"))
-            })?;
-
-        let outputs = tx
-            .transparent_bundle()
-            .map(|bundle| {
-                bundle
-                    .vout
-                    .iter()
-                    .map(|txout| (txout.recipient_address(), txout.value()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        check_transparent_outputs(outputs, expected, ufvk.p2pkh(), |addr| {
-            wallet
-                .get_transparent_address_metadata(account_id, addr)
-                .map(|meta| meta.map(|m| m.source().clone()))
-        })
-        .map_err(|e| match e {
-            TransparentOutputError::Lookup(e) => LegacyCode::Database.with_message(e.to_string()),
-            TransparentOutputError::UnrecognizedScript { vout } => {
-                LegacyCode::Wallet.with_message(fl!(
-                    "err-transparent-output-not-wallet-derived",
-                    output = format!("output index {vout}"),
-                ))
-            }
-            TransparentOutputError::MissingPayment(addr) => LegacyCode::Wallet.with_message(fl!(
-                "err-transparent-payment-missing",
-                address = Address::Transparent(addr).encode(&params),
-            )),
-            TransparentOutputError::UnknownAddress(addr)
-            | TransparentOutputError::DerivationMismatch(addr)
-            | TransparentOutputError::NoTransparentKey(addr) => {
-                LegacyCode::Wallet.with_message(fl!(
-                    "err-transparent-output-not-wallet-derived",
-                    output = Address::Transparent(addr).encode(&params),
-                ))
-            }
-            #[cfg(feature = "transparent-key-import")]
-            TransparentOutputError::NotDerived(addr) => LegacyCode::Wallet.with_message(fl!(
-                "err-transparent-output-not-wallet-derived",
-                output = Address::Transparent(addr).encode(&params),
-            )),
-        })?;
-
-        let mut pq3_outputs = tx
-            .pq_bundle()
-            .map(|bundle| {
-                bundle
-                    .vout()
-                    .iter()
-                    .map(|out| {
-                        (
-                            out.alg().to_byte(),
-                            *out.key_hash().as_bytes(),
-                            u64::from(out.value()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        pq3_outputs.sort();
-        if pq3_outputs != expected_pq3 {
+        // The builder creates one transaction per proposal step, in step order.
+        if txids.len() != expected_payments.len() {
             return Err(LegacyCode::Wallet.with_static(
-                "Internal error: the transaction's post-quantum transparent outputs differ from the requested payments.",
+                "Internal error: built transaction count does not match proposal step count.",
             ));
         }
 
-        transactions.push(tx);
-    }
+        let mut transactions = Vec::with_capacity(txids.len());
+        for ((txid, expected), expected_pq3) in
+            txids.iter().zip(expected_payments).zip(expected_pq3)
+        {
+            let tx = wallet
+                .get_transaction(*txid)
+                .map_err(|e| {
+                    LegacyCode::Database.with_message(format!("Failed to get transaction: {e}"))
+                })?
+                .ok_or_else(|| {
+                    LegacyCode::Wallet
+                        .with_message(format!("Wallet does not contain transaction {txid}"))
+                })?;
+
+            let outputs = tx
+                .transparent_bundle()
+                .map(|bundle| {
+                    bundle
+                        .vout
+                        .iter()
+                        .map(|txout| (txout.recipient_address(), txout.value()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            check_transparent_outputs(outputs, expected, ufvk.p2pkh(), |addr| {
+                wallet
+                    .get_transparent_address_metadata(account_id, addr)
+                    .map(|meta| meta.map(|m| m.source().clone()))
+            })
+            .map_err(|e| match e {
+                TransparentOutputError::Lookup(e) => {
+                    LegacyCode::Database.with_message(e.to_string())
+                }
+                TransparentOutputError::UnrecognizedScript { vout } => LegacyCode::Wallet
+                    .with_message(fl!(
+                        "err-transparent-output-not-wallet-derived",
+                        output = format!("output index {vout}"),
+                    )),
+                TransparentOutputError::MissingPayment(addr) => {
+                    LegacyCode::Wallet.with_message(fl!(
+                        "err-transparent-payment-missing",
+                        address = Address::Transparent(addr).encode(&params),
+                    ))
+                }
+                TransparentOutputError::UnknownAddress(addr)
+                | TransparentOutputError::DerivationMismatch(addr)
+                | TransparentOutputError::NoTransparentKey(addr) => LegacyCode::Wallet
+                    .with_message(fl!(
+                        "err-transparent-output-not-wallet-derived",
+                        output = Address::Transparent(addr).encode(&params),
+                    )),
+                #[cfg(feature = "transparent-key-import")]
+                TransparentOutputError::NotDerived(addr) => LegacyCode::Wallet.with_message(fl!(
+                    "err-transparent-output-not-wallet-derived",
+                    output = Address::Transparent(addr).encode(&params),
+                )),
+            })?;
+
+            let mut pq3_outputs = tx
+                .pq_bundle()
+                .map(|bundle| {
+                    bundle
+                        .vout()
+                        .iter()
+                        .map(|out| {
+                            (
+                                out.alg().to_byte(),
+                                *out.key_hash().as_bytes(),
+                                u64::from(out.value()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            pq3_outputs.sort();
+            if pq3_outputs != expected_pq3 {
+                return Err(LegacyCode::Wallet.with_static(
+                "Internal error: the transaction's post-quantum transparent outputs differ from the requested payments.",
+            ));
+            }
+
+            transactions.push(tx);
+        }
+        Ok(transactions)
+    })();
+    let transactions = verified.map_err(|e| {
+        refuse_built_transactions(e, &txids, |txid| {
+            wallet.with_mut(|mut db| {
+                if db.mark_transaction_failed(txid)? {
+                    Ok(true)
+                } else {
+                    // Unknown, mined, expired or already failed: nothing to do, unless the wallet
+                    // could not mark it (its chain tip unknown) and it can still be mined.
+                    db.unmined_transaction_can_be_mined(txid).map(|can| !can)
+                }
+            })
+        })
+    })?;
 
     let broadcast = APP.config().external.broadcast();
     if broadcast {
         for tx in &transactions {
-            chain.broadcast_transaction(tx).await.map_err(|e| {
-                LegacyCode::Wallet
-                    .with_message(format!("SendTransaction: Transaction commit failed:: {e}"))
-            })?;
+            chain
+                .broadcast_transaction(tx)
+                .await
+                .map_err(|e| broadcast_failed(e, &txids))?;
         }
     }
 
     Ok(SendResult::new(txids, broadcast))
+}
+
+/// The error for a payment the wallet built and stored but then refused to send (TCASH audit S1):
+/// `e`, the check's own error, followed by what became of the stored transactions.
+///
+/// `discard` marks one stored transaction failed (never to be sent, its inputs released) and
+/// returns whether it now can never be sent. Every transaction of the payment is discarded, so
+/// none can be handed to the node later by the wallet's rebroadcast (WR1). The message then says
+/// nothing was sent; it never says the payment is kept, so `tcash` reports a plain refusal (it
+/// treats only "Transaction commit failed" as a stored payment). If a transaction could not be
+/// discarded, the message says it may still be sent, and the error is logged.
+pub(super) fn refuse_built_transactions<E: fmt::Display>(
+    e: ErrorObjectOwned,
+    txids: &[TxId],
+    mut discard: impl FnMut(TxId) -> Result<bool, E>,
+) -> ErrorObjectOwned {
+    let mut not_marked = vec![];
+    for txid in txids {
+        match discard(*txid) {
+            Ok(true) => {}
+            Ok(false) => not_marked.push(format!("{txid} (the wallet's chain tip is unknown)")),
+            Err(err) => not_marked.push(format!("{txid} ({err})")),
+        }
+    }
+    let all = txids
+        .iter()
+        .map(|txid| txid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let check = e.message().trim_end_matches('.');
+    let message = if not_marked.is_empty() {
+        tracing::warn!(
+            "Refused to send transaction(s) {all}: {check}. Marked failed; their inputs are released"
+        );
+        format!(
+            "{check}; not sent: the wallet marked transaction(s) {all} failed and will never send them"
+        )
+    } else {
+        let not_marked = not_marked.join(", ");
+        tracing::error!(
+            "Refused to send transaction(s) {all}: {check}; could not mark failed: {not_marked}"
+        );
+        format!(
+            "{check}; not sent now, but the wallet could not mark transaction(s) {not_marked} failed: it may hand them to the node at a later block until they expire"
+        )
+    };
+    ErrorObjectOwned::owned(e.code(), message, e.data())
+}
+
+/// The error for a payment whose transactions the wallet built and stored but could not hand to
+/// the node (TCASH audit T7). The wallet hands its stored, unmined transactions to the node again
+/// at each new block (TCASH WR1), so the payment may still be made: the message names every
+/// transaction of the payment and says the wallet keeps them, so that a caller does not repeat
+/// it. `tcash` matches "Transaction commit failed" and "kept by the wallet as".
+///
+/// Stable texts (an integrator contract): "kept by the wallet as <txid>" here, and "will never send
+/// them" and "could not mark" in the refusal above are quoted by `tcash` and by the tcash-bridge
+/// operator runbook. Change them only together with both, and tell the bridge first. The tests
+/// below pin the exact wording.
+pub(super) fn broadcast_failed(e: impl fmt::Display, txids: &[TxId]) -> ErrorObjectOwned {
+    let txids = txids
+        .iter()
+        .map(|txid| txid.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    LegacyCode::Wallet.with_message(format!(
+        "SendTransaction: Transaction commit failed:: {e}; kept by the wallet as {txids} (the wallet hands its unmined transactions to the node again at each new block): do not repeat the payment"
+    ))
+}
+
+#[cfg(test)]
+mod broadcast_failed_tests {
+    use zcash_protocol::TxId;
+
+    use super::broadcast_failed;
+
+    /// TCASH audit T7: a broadcast failure after the wallet stored the payment names every
+    /// transaction it keeps and says not to repeat the payment.
+    #[test]
+    fn a_failed_broadcast_names_the_kept_transactions() {
+        let a = TxId::from_bytes([1; 32]);
+        let b = TxId::from_bytes([2; 32]);
+        let e = broadcast_failed("mempool is disabled", &[a, b]);
+        assert_eq!(
+            e.message(),
+            format!(
+                "SendTransaction: Transaction commit failed:: mempool is disabled; kept by the wallet as {a}, {b} (the wallet hands its unmined transactions to the node again at each new block): do not repeat the payment"
+            )
+        );
+        assert_eq!(e.code(), super::LegacyCode::Wallet as i32);
+    }
+}
+
+#[cfg(test)]
+mod refuse_built_tests {
+    use rand::{rand_core::UnwrapErr, rngs::SysRng};
+    use rusqlite::{Connection, named_params};
+    use zcash_client_backend::data_api::WalletWrite as _;
+    use zcash_client_sqlite::{WalletDb, util::SystemClock, wallet::init::WalletMigrator};
+    use zcash_protocol::{
+        TxId,
+        consensus::{self, BlockHeight},
+    };
+
+    use super::{LegacyCode, refuse_built_transactions};
+    use crate::network::Network;
+
+    /// What `tcash` matches to report a payment as stored by the wallet (audit T7, AUD2-1).
+    fn says_kept(message: &str) -> bool {
+        message.contains("Transaction commit failed") || message.contains("kept")
+    }
+
+    /// TCASH audit S1: a payment refused after it was built marks every one of its transactions
+    /// failed, and says it was not sent, never that it is kept.
+    #[test]
+    fn a_refused_payment_marks_every_transaction_failed() {
+        let a = TxId::from_bytes([1; 32]);
+        let b = TxId::from_bytes([2; 32]);
+        let check = || LegacyCode::Wallet.with_static("a transparent output is not the wallet's");
+
+        let mut discarded = vec![];
+        let e = refuse_built_transactions(check(), &[a, b], |txid| {
+            discarded.push(txid);
+            Ok::<_, std::convert::Infallible>(true)
+        });
+        assert_eq!(discarded, vec![a, b]);
+        assert_eq!(
+            e.message(),
+            format!(
+                "a transparent output is not the wallet's; not sent: the wallet marked transaction(s) {a}, {b} failed and will never send them"
+            )
+        );
+        assert_eq!(e.code(), LegacyCode::Wallet as i32);
+        assert!(!says_kept(e.message()));
+
+        // One could not be marked: the message says it may still be sent.
+        let e = refuse_built_transactions(check(), &[a, b], |txid| {
+            if txid == a {
+                Ok(true)
+            } else {
+                Err("database is locked")
+            }
+        });
+        assert_eq!(
+            e.message(),
+            format!(
+                "a transparent output is not the wallet's; not sent now, but the wallet could not mark transaction(s) {b} (database is locked) failed: it may hand them to the node at a later block until they expire"
+            )
+        );
+        assert!(!says_kept(e.message()));
+        let e = refuse_built_transactions(check(), &[a], |_| Ok::<_, &str>(false));
+        assert!(
+            e.message()
+                .contains(&format!("{a} (the wallet's chain tip is unknown)"))
+        );
+    }
+
+    /// TCASH audit S1, against a wallet database: a transaction the wallet built and stored is
+    /// rebroadcast at each new block until the wallet refuses it; marked failed by
+    /// [`refuse_built_transactions`] as `verify_and_broadcast_transactions` does, it is not.
+    #[test]
+    fn a_refused_transaction_is_never_rebroadcast() {
+        let params = Network::Tcash(consensus::TcashNetwork::Regtest);
+        let mut conn = Connection::open_in_memory().unwrap();
+        rusqlite::vtab::array::load_module(&conn).unwrap();
+        {
+            let mut db =
+                WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
+            WalletMigrator::new().init_or_migrate(&mut db).unwrap();
+            db.update_chain_tip(BlockHeight::from_u32(100)).unwrap();
+        }
+
+        let built = TxId::from_bytes([7; 32]);
+        conn.execute(
+            "INSERT INTO transactions (txid, created, raw, expiry_height, target_height, min_observed_height)
+             VALUES (:txid, '2026-12-05T00:00:00Z', X'00', 141, 101, 101)",
+            named_params![":txid": built.as_ref()],
+        )
+        .unwrap();
+        let mut db = WalletDb::from_connection(&mut conn, params, SystemClock, UnwrapErr(SysRng));
+        let rebroadcast = |db: &WalletDb<_, _, _, _>| -> Vec<TxId> {
+            db.unmined_own_transactions(usize::MAX)
+                .unwrap()
+                .iter()
+                .map(|t| t.txid())
+                .collect()
+        };
+        assert_eq!(rebroadcast(&db), vec![built]);
+
+        let e = refuse_built_transactions(
+            LegacyCode::Wallet.with_static("refused"),
+            &[built],
+            |txid| {
+                if db.mark_transaction_failed(txid)? {
+                    Ok(true)
+                } else {
+                    db.unmined_transaction_can_be_mined(txid).map(|can| !can)
+                }
+            },
+        );
+        assert!(e.message().contains("not sent: the wallet marked"));
+        assert!(rebroadcast(&db).is_empty());
+        assert!(!db.unmined_transaction_can_be_mined(built).unwrap());
+    }
 }
 
 /// The result of sending a payment.

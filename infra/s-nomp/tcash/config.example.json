@@ -3,8 +3,9 @@
     "logLevel": "debug",
     "logColors": false,
 
-    "cliPort": 17117,
+    "cliPort": 0,
     "cliServer": "127.0.0.1",
+    "_comment_cli": "0 turns off s-nomp's unauthenticated CLI port (CHANGES POOL-9); TCASH's pool doesn't need it (zebrad has no blocknotify). If you turn it on, keep cliServer on 127.0.0.1.",
 
     "clustering": {"enabled": false, "forks": "auto"},
 
@@ -16,6 +17,10 @@
         "validateWorkerUsername": false,
         "_comment_validateWorkerUsername": "false: payouts are off, and zebrad's validateaddress knows only transparent addresses, so miners using a tcutest... UA as their username would be refused.",
         "tcpProxyProtocol": false,
+        "maxConnections": 10000,
+        "maxConnectionsPerIP": 64,
+        "handshakeTimeout": 30,
+        "_comment_limits": "Stratum abuse limits (CHANGES POOL-6): connections per pool process and per IP address (0 = no cap; the per-IP cap is off with tcpProxyProtocol), and seconds a new connection has to authorize. With clustering each fork has its own caps.",
         "banning": {
             "enabled": true,
             "time": 600,

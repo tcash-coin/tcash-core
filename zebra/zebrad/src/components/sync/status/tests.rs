@@ -179,8 +179,10 @@ fn high_sync_lengths() {
     assert!(!status.is_close_to_tip());
 }
 
-/// TCASH (PLAN Z10): solo mining without peers is only allowed on TCASH Testnet, and only with
-/// the internal miner enabled.
+/// TCASH (PLAN Z10, P61 (2)): solo mining without peers is only allowed on TCASH Testnet, only
+/// with the internal miner enabled, and only with `mining.tcash_testnet_solo_bootstrap` set.
+///
+/// The whole truth table, on every network.
 #[test]
 fn tcash_testnet_solo_mining_is_only_allowed_on_tcash_testnet() {
     use zebra_chain::parameters::{tcash::TcashKind, Network};
@@ -189,33 +191,63 @@ fn tcash_testnet_solo_mining_is_only_allowed_on_tcash_testnet() {
 
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter() {
-        for internal_miner in [false, true] {
-            assert!(
-                !tcash_testnet_solo_mining_allowed(&network, internal_miner),
-                "{network}"
-            );
-        }
-    }
+    let mut networks: Vec<Network> = Network::iter().chain(Network::iter_tcash()).collect();
     // Configured Zcash Testnets and Regtest are never allowed either.
-    assert!(!tcash_testnet_solo_mining_allowed(
-        &Network::new_regtest(Default::default()),
-        true
-    ));
+    networks.push(Network::new_regtest(Default::default()));
 
-    for network in Network::iter_tcash() {
+    for network in networks {
         let is_tcash_testnet =
             matches!(&network, Network::Tcash(params) if params.kind() == TcashKind::Testnet);
-        assert!(
-            !tcash_testnet_solo_mining_allowed(&network, false),
-            "{network}"
-        );
-        assert_eq!(
-            tcash_testnet_solo_mining_allowed(&network, true),
-            is_tcash_testnet,
-            "{network}"
-        );
+        for internal_miner in [false, true] {
+            for solo_bootstrap in [false, true] {
+                assert_eq!(
+                    tcash_testnet_solo_mining_allowed(&network, internal_miner, solo_bootstrap),
+                    is_tcash_testnet && internal_miner && solo_bootstrap,
+                    "{network} internal_miner={internal_miner} solo_bootstrap={solo_bootstrap}"
+                );
+            }
+        }
     }
+}
+
+/// TCASH (P61 (2)): the solo bootstrap opt-in is off by default, so a TCASH Testnet node with the
+/// internal miner and no peers waits for peers instead of mining a chain of its own.
+#[test]
+fn tcash_testnet_solo_bootstrap_is_off_by_default() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zebra_chain::parameters::Network;
+
+    use super::{tcash_testnet_solo_mining_allowed, LivePeerCount};
+
+    let _init_guard = zebra_test::init();
+
+    let mining = zebra_rpc::config::mining::Config::default();
+    assert!(!mining.tcash_testnet_solo_bootstrap);
+
+    let network = Network::new_tcash_testnet();
+    assert!(!tcash_testnet_solo_mining_allowed(
+        &network,
+        true,
+        mining.tcash_testnet_solo_bootstrap
+    ));
+
+    let peers = Arc::new(AtomicUsize::new(0));
+    let live_peers = {
+        let peers = peers.clone();
+        LivePeerCount::new(move || peers.load(Ordering::SeqCst))
+    };
+    let (status, _recent_sync_lengths) = SyncStatus::new_for_network(&network);
+    let status = status.with_tcash_testnet_solo_mining(
+        &network,
+        true,
+        mining.tcash_testnet_solo_bootstrap,
+        live_peers,
+    );
+    assert!(
+        !status.is_close_to_tip(),
+        "a TCASH Testnet miner with no peers and no opt-in is not at the tip"
+    );
 }
 
 /// TCASH (PLAN Z10): with solo mining enabled, a TCASH Testnet node is close to the tip while it
@@ -239,7 +271,8 @@ fn tcash_testnet_solo_mining_sync_status() {
 
     let tcash_testnet = Network::new_tcash_testnet();
     let (status, mut recent_sync_lengths) = SyncStatus::new_for_network(&tcash_testnet);
-    let status = status.with_tcash_testnet_solo_mining(&tcash_testnet, true, live_peers.clone());
+    let status =
+        status.with_tcash_testnet_solo_mining(&tcash_testnet, true, true, live_peers.clone());
 
     // No peers: close to the tip, even with no sync lengths.
     assert!(status.is_close_to_tip());
@@ -276,8 +309,12 @@ fn tcash_testnet_solo_mining_sync_status() {
             continue;
         }
         let (status, _recent_sync_lengths) = SyncStatus::new_for_network(&network);
-        let status =
-            status.with_tcash_testnet_solo_mining(&network, internal_miner, live_peers.clone());
+        let status = status.with_tcash_testnet_solo_mining(
+            &network,
+            internal_miner,
+            true,
+            live_peers.clone(),
+        );
         assert!(!status.is_close_to_tip(), "{network} {internal_miner}");
     }
 }
@@ -302,7 +339,7 @@ async fn tcash_testnet_solo_mining_wakes_waiters_without_peers() {
 
     let network = Network::new_tcash_testnet();
     let (status, _recent_sync_lengths) = SyncStatus::new_for_network(&network);
-    let mut status = status.with_tcash_testnet_solo_mining(&network, true, live_peers);
+    let mut status = status.with_tcash_testnet_solo_mining(&network, true, true, live_peers);
 
     assert!(
         timeout(

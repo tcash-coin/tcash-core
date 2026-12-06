@@ -71,6 +71,11 @@ refuses "TOML injection in the address" "is not a" MINER_ADDRESS='Tm"
 internal_miner = false'
 refuses "TOML injection in the tag" "COINBASE_TAG may hold" MINER_ADDRESS=$TM COINBASE_TAG='a"b'
 refuses "tag without a miner" "MINER_ADDRESS is not" COINBASE_TAG=x
+accepts "solo bootstrap (T10a)" 'tcash_testnet_solo_bootstrap = true' MINER_ADDRESS=$TM SOLO_BOOTSTRAP=1
+accepts "checkpoint sync off (T5-CKPT)" 'checkpoint_sync = false' CHECKPOINT_SYNC=0
+refuses "checkpoint sync with a bad value" "CHECKPOINT_SYNC must be 1 or 0" CHECKPOINT_SYNC=no
+refuses "solo bootstrap without a miner" "SOLO_BOOTSTRAP is set but MINER_ADDRESS is not" SOLO_BOOTSTRAP=1
+refuses "solo bootstrap with a bad value" "SOLO_BOOTSTRAP must be 1 or 0" MINER_ADDRESS=$TM SOLO_BOOTSTRAP=yes
 
 # Peers and addresses.
 accepts "own peers" 'initial_testnet_peers = ["node1.testnet.tcash.one:18533", "203.0.113.5:18533"]' \

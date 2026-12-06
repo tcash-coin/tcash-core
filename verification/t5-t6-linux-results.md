@@ -1,7 +1,6 @@
-# T5 and T6 results (2026-12-03)
+# T5 results (2026-12-03)
 
-Tasks from the team's Linux test-machine task list, run on a maintainer's Linux machine (AMD Ryzen 7
-5700U, 16 threads with AVX and AVX2, 14 GiB RAM, Arch Linux / Omarchy, kernel 7.2.15-1-omarchy).
+Run on a Linux test machine (Linux x86-64 with AVX and AVX2, Arch Linux) and in a Debian 13 container.
 
 ## T5: the nheqminer Boost fix (`91d0b0ed6`, branch `change/TB8-nheqminer-boost`)
 
@@ -31,5 +30,3 @@ deprecated headers. One comes from `boost/bind.hpp` (global `_1`, `_2` placehold
 `boost/smart_ptr/detail/deprecated_macros.hpp`. They aren't warnings today. A future Boost release may remove
 those headers, so switching to `<boost/bind/bind.hpp>` with `using namespace boost::placeholders` (or lambdas) would
 avoid the next break.
-
-T6 (a setting of the project's web hosting) is recorded in the team's operations documentation.

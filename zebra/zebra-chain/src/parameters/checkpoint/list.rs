@@ -41,6 +41,17 @@ const MAINNET_CHECKPOINTS: &str = include_str!("main-checkpoints.txt");
 /// information.
 pub(crate) const TESTNET_CHECKPOINTS: &str = include_str!("test-checkpoints.txt");
 
+/// The hard-coded checkpoints for TCASH Testnet (audit T5, CHANGES T5-CKPT), in the same format.
+///
+/// Generated with `tools/tcash-testnet-checkpoints.py`, which chooses heights as `zebra-checkpoints`
+/// does, stays [`MAX_BLOCK_REORG_HEIGHT`](crate::parameters::constants::MAX_BLOCK_REORG_HEIGHT)
+/// blocks below the tip, and checks every block's link to its parent. Before a release, regenerate
+/// it from our own fully synced node and compare it with the explorer (`release/RELEASING.md`).
+///
+/// A Testnet reset (new genesis) must reset this file to the new genesis alone.
+/// TCASH Mainnet and Regtest stay genesis-only.
+pub(crate) const TCASH_TESTNET_CHECKPOINTS: &str = include_str!("tcash-test-checkpoints.txt");
+
 lazy_static::lazy_static! {
     /// Parsed mainnet checkpoint list, cached to avoid re-parsing on every use.
     static ref MAINNET_CHECKPOINT_LIST: Arc<CheckpointList> =
@@ -49,6 +60,13 @@ lazy_static::lazy_static! {
     /// Parsed testnet checkpoint list, cached to avoid re-parsing on every use.
     pub(crate) static ref TESTNET_CHECKPOINT_LIST: Arc<CheckpointList> =
         Arc::new(TESTNET_CHECKPOINTS.parse().expect("hard-coded testnet checkpoint list parses"));
+
+    /// Parsed TCASH Testnet checkpoint list, cached to avoid re-parsing on every use.
+    pub(crate) static ref TCASH_TESTNET_CHECKPOINT_LIST: Arc<CheckpointList> = Arc::new(
+        TCASH_TESTNET_CHECKPOINTS
+            .parse()
+            .expect("hard-coded TCASH Testnet checkpoint list parses")
+    );
 }
 
 impl Network {
@@ -70,7 +88,8 @@ impl Network {
         match self {
             Network::Mainnet => MAINNET_CHECKPOINT_LIST.clone(),
             Network::Testnet(params) => params.checkpoints(),
-            // Genesis only.
+            // TCASH Testnet's shipped list; genesis only on TCASH Mainnet and Regtest (see
+            // `tcash::Parameters`).
             Network::Tcash(params) => params.testnet_parameters().checkpoints(),
         }
     }

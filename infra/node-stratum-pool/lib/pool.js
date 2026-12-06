@@ -48,6 +48,12 @@ var pool = module.exports = function pool(options, authorizeFn) {
     var emitSpecialLog = function (text) {
         _this.emit('log', 'special', text);
     };
+    // TCASH (CHANGES POOL-6, audit FC-24): client text in the log is truncated and escaped
+    // (upstream logged up to 10 KB of it raw per line at the shipped debug level).
+    var clientText = function (text) {
+        text = String(text);
+        return JSON.stringify(text.length > 200 ? text.slice(0, 200) + '...' : text);
+    };
 
 
     if (!(options.coin.algorithm in algos)) {
@@ -81,7 +87,9 @@ var pool = module.exports = function pool(options, authorizeFn) {
 
         GetBlockTemplate(function (error, result) {
             if (error) {
-                emitErrorLog('Error with getblocktemplate on creating first job, server cannot start');
+                // TCASH (CHANGES POOL-2): retry instead of staying up with stratum closed.
+                emitErrorLog('Error with getblocktemplate on creating first job - retrying in 5 seconds');
+                setTimeout(function () { GetFirstJob(finishedCallback); }, 5000);
                 return;
             }
 
@@ -364,7 +372,12 @@ var pool = module.exports = function pool(options, authorizeFn) {
             finishedCallback();
 
         }).on('connectionFailed', function (error) {
-            emitErrorLog('Failed to connect daemon(s): ' + JSON.stringify(error));
+            // TCASH (CHANGES POOL-14): log which daemon failed and why, never its credentials
+            // (each result carries its whole config entry, password included).
+            emitErrorLog('Failed to connect daemon(s): ' + JSON.stringify((error || []).map(function (r) {
+                return {daemon: r.instance && r.instance.index, host: r.instance && r.instance.host,
+                    port: r.instance && r.instance.port, error: r.error};
+            })));
 
         }).on('error', function (message) {
             emitErrorLog(message);
@@ -392,7 +405,10 @@ var pool = module.exports = function pool(options, authorizeFn) {
 
         _this.daemon.batchCmd(batchRpcCalls, function (error, results) {
             if (error || !results) {
-                emitErrorLog('Could not start pool, error with init batch RPC call: ' + JSON.stringify(error));
+                // TCASH (CHANGES POOL-2): zebrad may still be starting; try again.
+                emitErrorLog('Could not start pool, error with init batch RPC call: ' + JSON.stringify(error) +
+                    ' - retrying in 5 seconds');
+                setTimeout(function () { DetectCoinData(finishedCallback); }, 5000);
                 return;
             }
 
@@ -488,6 +504,9 @@ var pool = module.exports = function pool(options, authorizeFn) {
                 }
             });
 
+        }).on('connectionLimit', function (ip, reason) {
+            emitLog('Refused a connection from ' + ip + ': ' + reason);
+
         }).on('client.connected', function (client) {
             if (typeof(_this.varDiff[client.socket.localPort]) !== 'undefined') {
                 _this.varDiff[client.socket.localPort].manageClient(client);
@@ -530,10 +549,17 @@ var pool = module.exports = function pool(options, authorizeFn) {
                 resultCallback(result.error, result.result ? true : null);
 
             }).on('malformedMessage', function (message) {
-                emitWarningLog('Malformed message from ' + client.getLabel() + ': ' + message);
+                emitWarningLog('Malformed message from ' + client.getLabel() + ': ' + clientText(message));
+
+            }).on('clientError', function (err) {
+                emitWarningLog('Dropped ' + client.getLabel() + ' after an error handling its request: ' +
+                    (err && err.message));
 
             }).on('socketError', function (err) {
                 emitWarningLog('Socket error from ' + client.getLabel() + ': ' + JSON.stringify(err));
+
+            }).on('handshakeTimeout', function () {
+                emitLog('Closed ' + client.getLabel() + ': not authorized within the handshake timeout');
 
             }).on('socketTimeout', function (reason) {
                 emitWarningLog('Connected timed out for ' + client.getLabel() + ': ' + reason)
@@ -548,13 +574,13 @@ var pool = module.exports = function pool(options, authorizeFn) {
                 emitLog('Forgave banned IP ' + client.remoteAddress);
 
             }).on('unknownStratumMethod', function (fullMessage) {
-                emitLog('Unknown stratum method from ' + client.getLabel() + ': ' + fullMessage.method);
+                emitLog('Unknown stratum method from ' + client.getLabel() + ': ' + clientText(fullMessage.method));
 
             }).on('socketFlooded', function () {
                 emitWarningLog('Detected socket flooding from ' + client.getLabel());
 
             }).on('tcpProxyError', function (data) {
-                emitErrorLog('Client IP detection failed, tcpProxyProtocol is enabled yet did not receive proxy protocol message, instead got data: ' + data);
+                emitErrorLog('Client IP detection failed, tcpProxyProtocol is enabled yet did not receive proxy protocol message, instead got data: ' + clientText(data));
 
             }).on('bootedBannedWorker', function () {
                 emitWarningLog('Booted worker ' + client.getLabel() + ' who was connected from an IP address that was just banned');

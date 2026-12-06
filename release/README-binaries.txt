@@ -82,6 +82,9 @@ Add the printed post-quantum address (tcpqtest1...) to zebrad.toml and restart z
     miner_address = "tcpqtest1..."
     internal_miner = true
 
+The miner mines only while zebrad has peers and is synced: a node that can't reach the network
+waits instead of mining a chain of its own.
+
 There is a separate archive for macOS on Apple Silicon (tcash-<version>-macos-aarch64.tar.gz).
 Windows: run this Linux release in WSL 2, or use the Docker image.
 

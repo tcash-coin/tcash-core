@@ -30,6 +30,18 @@ use crate::{
     config::ZebradConfig,
 };
 
+/// TCASH (audit S19): where a crash report is filed. The panic hook's "report this issue" link
+/// opens a new issue here, never on the Zcash Foundation's Zebra tracker, which doesn't handle
+/// TCASH builds. A compile-time string: this fork's zebrad reports to TCASH on every network
+/// (only TCASH networks are in a release build).
+pub const TCASH_ISSUES_URL: &str = "https://github.com/tcash-coin/tcash-core/issues";
+
+/// [`TCASH_ISSUES_URL`]'s page for a new issue, which the panic hook pre-fills.
+pub const TCASH_NEW_ISSUE_URL: &str = "https://github.com/tcash-coin/tcash-core/issues/new";
+
+/// TCASH (audit S19): the author that `zebrad --help` names.
+pub const TCASH_AUTHOR: &str = "TCASH developers";
+
 /// See <https://docs.rs/abscissa_core/latest/src/abscissa_core/application/exit.rs.html#7-10>
 /// Print a fatal error message and exit
 fn fatal_error(app_name: String, err: &dyn std::error::Error) -> ! {
@@ -371,7 +383,7 @@ impl Application for ZebradApp {
         builder = builder
             .theme(theme)
             .panic_section(metadata_section.clone())
-            .issue_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new"))
+            .issue_url(TCASH_NEW_ISSUE_URL)
             .issue_filter(|kind| match kind {
                 color_eyre::ErrorKind::NonRecoverable(error) => {
                     let error_str = match error.downcast_ref::<String>() {

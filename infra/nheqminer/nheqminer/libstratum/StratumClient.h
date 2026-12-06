@@ -12,6 +12,7 @@
 #include <boost/asio/deadline_timer.hpp>
 // TCASH (CHANGES TB14h): <boost/bind.hpp> is deprecated (it put _1, _2 … in the global namespace).
 #include <boost/bind/bind.hpp>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <atomic>
@@ -110,6 +111,16 @@ public:
                      string const & user, string const & pass);
 
     bool isRunning() { return m_running; }
+    // TCASH (CHANGES POOL-12): reconnect delays. The first retry waits `initial`, each further
+    // one twice as long up to `max`; a successful authorization starts over at `initial`.
+    void setReconnectDelays(std::chrono::milliseconds initial, std::chrono::milliseconds max)
+    {
+        m_reconnectInitial = initial;
+        m_reconnectMax = max;
+        m_reconnectDelay = initial;
+    }
+    // The delay the next reconnect will wait (for tests).
+    std::chrono::milliseconds nextReconnectDelay() const { return m_reconnectDelay; }
     bool isConnected() { return m_connected && m_authorized; }
     bool current() { return p_current; }
     bool submit(const Solution* solution, const std::string& jobid);
@@ -129,9 +140,14 @@ private:
     cred_t m_primary;
     cred_t m_failover;
 
-    bool m_authorized;
-    bool m_connected;
-    bool m_running = true;
+    std::atomic<bool> m_authorized;
+    std::atomic<bool> m_connected;
+    std::atomic<bool> m_running{true};
+
+    std::chrono::milliseconds m_reconnectInitial{3000};
+    std::chrono::milliseconds m_reconnectMax{60000};
+    std::chrono::milliseconds m_reconnectDelay{3000};
+    std::mutex x_write;
 
     int    m_retries = 0;
     int    m_maxRetries;

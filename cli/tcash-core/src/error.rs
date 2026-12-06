@@ -47,11 +47,14 @@ pub enum ErrorCode {
     /// A release of the installed version whose archive differs from the installed one: a
     /// possible tampering signal (audit FC-15). No runnable hint. Exit 17.
     ArchiveMismatch,
+    /// The node has no peers, so solo mining would mine a chain of its own: refused (PLAN P61
+    /// (2)). Fix the node's connection, then run the command again. Exit 18.
+    NoPeers,
 }
 
 impl ErrorCode {
     /// Every code, for documentation tests.
-    pub const ALL: [ErrorCode; 17] = [
+    pub const ALL: [ErrorCode; 18] = [
         ErrorCode::Internal,
         ErrorCode::Usage,
         ErrorCode::NotInitialized,
@@ -69,6 +72,7 @@ impl ErrorCode {
         ErrorCode::Busy,
         ErrorCode::RollbackRefused,
         ErrorCode::ArchiveMismatch,
+        ErrorCode::NoPeers,
     ];
 
     /// The process exit status for this code.
@@ -91,6 +95,7 @@ impl ErrorCode {
             ErrorCode::Busy => 15,
             ErrorCode::RollbackRefused => 16,
             ErrorCode::ArchiveMismatch => 17,
+            ErrorCode::NoPeers => 18,
         }
     }
 
@@ -114,6 +119,7 @@ impl ErrorCode {
             ErrorCode::Busy => "busy",
             ErrorCode::RollbackRefused => "rollback_refused",
             ErrorCode::ArchiveMismatch => "archive_mismatch",
+            ErrorCode::NoPeers => "no_peers",
         }
     }
 }

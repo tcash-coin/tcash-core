@@ -77,7 +77,7 @@ wait_for() { # <description> <seconds> <command...>
 }
 zebra() { # <method> <params-json>: prints .result
   local out
-  out=$(curl -sS --max-time 60 -H 'content-type: application/json' \
+  out=$(curl -sS --max-time 60 -H 'content-type: application/json' -u "pool:$(cat "$WORK/rpc-password")" \
     --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" "http://127.0.0.1:$RPC/") || return 1
   [ "$(jq -r '.error // empty | tostring' <<<"$out")" = "" ] || { echo "RPC $1 failed: $out" >&2; return 1; }
   jq -c '.result' <<<"$out"
@@ -88,6 +88,9 @@ rstat() { local v; v=$(redis-cli -p "$REDIS" hget "$COIN:stats" "$1"); echo "${v
 
 # ------------------------------------------------------------------------------------------------
 step "start a TCASH Regtest zebrad mining to an Ironwood UA"
+# RPC with static credentials, as docs/tcash/pool.md recommends (CHANGES POOL-11).
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WORK/rpc-password"
+chmod 600 "$WORK/rpc-password"
 cat > "$WORK/zebrad.toml" <<EOF
 [network]
 network = "TcashRegtest"
@@ -100,7 +103,8 @@ cache_dir = "$WORK/zebra-state"
 
 [rpc]
 listen_addr = "127.0.0.1:$RPC"
-enable_cookie_auth = false
+rpc_user = "pool"
+rpc_password_file = "$WORK/rpc-password"
 
 [mining]
 miner_address = "$UA"
@@ -126,9 +130,9 @@ jq --argjson cli "$CLI" --argjson redis "$REDIS" '
   | .defaultPoolConfigs.redis.port = $redis | .redis.port = $redis
   | .defaultPoolConfigs.blockRefreshInterval = 500
   | .website.enabled = false' "$SNOMP/tcash/config.example.json" > "$WORK/config.json"
-jq --arg addr "$TADDR" --arg port "$STRATUM" --argjson rpc "$RPC" '
+jq --arg addr "$TADDR" --arg port "$STRATUM" --argjson rpc "$RPC" --arg pw "$WORK/rpc-password" '
   .coin = "tcash/regtest.json" | .address = $addr
-  | .daemons[0].port = $rpc | .paymentProcessing.daemon.port = $rpc
+  | .daemons[0].port = $rpc | .daemons[0].passwordFile = $pw | .paymentProcessing.daemon.port = $rpc
   # Diff 0.0002: a share target of ~2^255.3, so most solutions are shares (no vardiff).
   | .ports = {($port): {"diff": 0.0002, "tls": false}}' \
   "$SNOMP/tcash/pool_configs/tcash_testnet.json" > "$WORK/pool_configs/tcash_regtest.json"

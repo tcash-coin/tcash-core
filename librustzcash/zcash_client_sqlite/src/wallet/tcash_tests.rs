@@ -3,12 +3,12 @@
 //! TCASH has no Sapling pool, so a TCASH wallet must never create, store or show an address with
 //! a Sapling receiver. Zcash wallets keep upstream behaviour.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use secrecy::SecretVec;
 use tempfile::NamedTempFile;
 use zcash_client_backend::data_api::{AccountBirthday, WalletRead, WalletWrite, chain::ChainState};
 use zcash_keys::{
-    address::Address,
+    address::{Address, UnifiedAddress},
     keys::{
         AddressGenerationError, ReceiverRequirement::*, UnifiedAddressRequest, UnifiedSpendingKey,
     },
@@ -26,6 +26,18 @@ use crate::{
     testing::db::{test_clock, test_rng},
     util::testing::FixedClock,
     wallet::init::WalletMigrator,
+};
+
+#[cfg(feature = "orchard")]
+use {
+    incrementalmerkletree::Position,
+    orchard::{
+        ValuePool,
+        note::{Note, NoteVersion, RandomSeed, Rho},
+        value::NoteValue,
+    },
+    zcash_client_backend::wallet::WalletOrchardOutput,
+    zcash_note_encryption::EphemeralKeyBytes,
 };
 
 /// The seed of every test account.
@@ -240,4 +252,131 @@ fn chain_address_request_per_chain() {
         ),
         Err(AddressGenerationError::NoSatisfiableReceiver)
     ));
+}
+
+/// Records, as scanning does when it finds an Orchard note paid to the account's address at
+/// `index` (`put_received_note` through `ensure_address`), that address as exposed at `height`.
+#[cfg(feature = "orchard")]
+pub(crate) fn record_scanned_orchard_note<P: Parameters + Clone + 'static>(
+    db: &mut TestDb<P>,
+    params: &P,
+    account: crate::AccountUuid,
+    index: DiversifierIndex,
+    height: BlockHeight,
+) {
+    let recipient = UnifiedSpendingKey::from_seed(params, &SEED, AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key()
+        .orchard()
+        .unwrap()
+        .address_at(index, zip32::Scope::External);
+    let rho = Option::from(Rho::from_bytes(&[0; 32])).unwrap();
+    let rseed = Option::from(RandomSeed::from_bytes([0x1b; 32], &rho)).unwrap();
+    let note: Note = Option::from(Note::from_parts(
+        recipient,
+        NoteValue::from_raw(NOTE_VALUE),
+        rho,
+        rseed,
+        NoteVersion::V2,
+    ))
+    .unwrap();
+    let output = WalletOrchardOutput::from_parts(
+        0,
+        EphemeralKeyBytes([0; 32]),
+        (note, ValuePool::Orchard),
+        false,
+        Position::from(0u64),
+        None,
+        account,
+        Some(zip32::Scope::External),
+    );
+    let tx = db.conn.transaction().unwrap();
+    super::orchard::ensure_address(&tx, params, &output, Some(height)).unwrap();
+    tx.commit().unwrap();
+}
+
+/// The value of the notes [`record_scanned_orchard_note`] records (any value will do).
+#[cfg(feature = "orchard")]
+const NOTE_VALUE: u64 = 10_000;
+
+/// The address stored for `account` at `index` (external scope), decoded, if any.
+pub(crate) fn stored_address_at<P: Parameters + Clone + 'static>(
+    db: &TestDb<P>,
+    params: &P,
+    account: crate::AccountUuid,
+    index: DiversifierIndex,
+) -> Option<UnifiedAddress> {
+    db.conn
+        .query_row(
+            "SELECT addresses.address FROM addresses
+             JOIN accounts ON accounts.id = addresses.account_id
+             WHERE accounts.uuid = :uuid AND key_scope = :external
+             AND diversifier_index_be = :index",
+            rusqlite::named_params! {
+                ":uuid": account.expose_uuid(),
+                ":external": super::KeyScope::EXTERNAL.encode(),
+                ":index": super::encoding::encode_diversifier_index_be(index),
+            },
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+        .map(
+            |s| match Address::decode(params, &s).expect("stored addresses decode") {
+                Address::Unified(ua) => *ua,
+                other => panic!("not a unified address: {other:?}"),
+            },
+        )
+}
+
+/// The first diversifier index from 1000 at which the account of [`SEED`] has a Sapling
+/// receiver (below 2^31, so it has a transparent receiver too).
+#[cfg(feature = "orchard")]
+pub(crate) fn index_with_sapling<P: Parameters>(params: &P) -> DiversifierIndex {
+    UnifiedSpendingKey::from_seed(params, &SEED, AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key()
+        .sapling()
+        .unwrap()
+        .find_address(DiversifierIndex::from(1_000u32))
+        .unwrap()
+        .0
+}
+
+/// WR5-1: scanning records a funded diversifier index that the wallet had not stored (as after a
+/// seed restore) without a Sapling receiver on TCASH, with Orchard and P2PKH. Zcash networks keep
+/// upstream behaviour (every receiver the key has).
+#[cfg(feature = "orchard")]
+#[test]
+fn scanning_records_a_funded_index_without_sapling_on_tcash() {
+    fn recorded<P: Parameters + Clone + 'static>(params: P) -> UnifiedAddress {
+        let (_file, mut db) = wallet(params.clone());
+        let account = create_account(&mut db, &params);
+        let index = index_with_sapling(&params);
+        assert!(stored_address_at(&db, &params, account, index).is_none());
+        let tip = db.chain_height().unwrap().unwrap();
+        record_scanned_orchard_note(&mut db, &params, account, index, tip);
+        stored_address_at(&db, &params, account, index).expect("recorded by the scan")
+    }
+    for network in [
+        TcashNetwork::Main,
+        TcashNetwork::Test,
+        TcashNetwork::Regtest,
+    ] {
+        let ua = recorded(network);
+        assert!(
+            ua.orchard().is_some() && ua.sapling().is_none() && ua.transparent().is_some(),
+            "{network:?}"
+        );
+    }
+    for network in [
+        consensus::Network::MainNetwork,
+        consensus::Network::TestNetwork,
+    ] {
+        let ua = recorded(network);
+        assert!(
+            ua.orchard().is_some() && ua.sapling().is_some() && ua.transparent().is_some(),
+            "{network:?}"
+        );
+    }
 }

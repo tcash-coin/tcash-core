@@ -72,7 +72,10 @@ ends sooner waits at most until then, once a day); any failure is silent. The ti
 attempt and the verified answer are kept in `~/.tcash/update-check.json` (with `last_error`, for
 debugging), so there is at most one request a day. **Privacy:** the request tells the release host
 (GitHub) this computer's IP address and that it runs `tcash`. It uses the proxy in `ALL_PROXY`,
-`HTTPS_PROXY` or `HTTP_PROXY` if set. **Off:** `update_check = false` in `~/.tcash/config.toml`
+`HTTPS_PROXY` or `HTTP_PROXY` if set (the first one set; `socks5h://`, `socks5://`, `socks4a://`,
+`socks4://`, `http://` or `https://`; hosts in `NO_PROXY` are reached directly), exactly as
+`install` does: a proxy that is set but malformed or unreachable means no check, never a direct
+connection. **Off:** `update_check = false` in `~/.tcash/config.toml`
 (a top-level key), or the environment variable `TCASH_NO_UPDATE_CHECK=1`.
 
 ## Exit codes
@@ -97,6 +100,7 @@ debugging), so there is at most one request a day. **Privacy:** the request tell
 | 15 | `busy` | Another `tcash` command is changing the data directory | Wait, then retry |
 | 16 | `rollback_refused` | `install`/`update` refused a release older than the installed one (a rollback) | Nothing to run: keep the installed release and tell the person. **Never add `--allow-downgrade` on your own**: only the person can ask for a downgrade |
 | 17 | `archive_mismatch` | `install`/`update` was offered the installed version with another archive: a signed release never changes, so this may be tampering | Nothing to run: keep the installed release, tell the person and report the release URL. **Never add `--allow-downgrade` on your own** |
+| 18 | `no_peers` | `mine start` (solo) refused: the node found no peers within 90 s, so mining alone would mine a chain of its own (PLAN P61 (2)). Mining stays as it was | Fix the connection (outgoing port 18533; `tcash doctor`'s `peers` check), then `tcash mine start` |
 
 ## Behaviour for scripts and agents
 
@@ -107,11 +111,15 @@ debugging), so there is at most one request a day. **Privacy:** the request tell
   (`node start` on a running node, `mine stop` when not mining), except where noted: `init`
   never overwrites and fails with exit 4 the second time, and **`wallet send` and `wallet shield`
   are not idempotent**: each run that succeeds makes a new transaction. After a `send` or
-  `shield` failed with exit 6 or 10 (the answer was lost, the wallet stopped, or the
-  transaction was still being built), the payment may have left: never repeat it blindly. Run
+  `shield` failed with exit 1, 6 or 10 (the answer was lost or unreadable, the wallet stopped, or
+  the transaction was still being built; `message` says "outcome unknown" or names the
+  operation), the payment may have left: never repeat it blindly. Run
   `wallet operations --json` (with `--id <OPID>` when the error names one) and
-  `wallet balance --json` first; the error's `hint` says so. A failure with any other exit code
-  sent nothing.
+  `wallet balance --json` first; the error's `hint` says so. Exit 14 whose `message` says "kept
+  by the wallet" (with the transaction id, `kept by the wallet as <TXID>`, from a wallet of this
+  release on) means the wallet built and stored the transaction but the node did not take it
+  yet: the wallet hands it to the node again at each new block, so it may still be paid. Don't
+  repeat it either. Any other exit 14, and every other exit code, sent nothing.
 - **Secrets** (the seed phrase, RPC cookies, the wallet's identity) never appear in arguments, in
   JSON output or in logs. They are read from and written to files with owner-only permissions.
 
@@ -138,18 +146,40 @@ One definition, used by `status` (`sync`), `status --wait synced`, `node status`
 - **The node is synced** (`node_synced`) when its RPC answers, its height is at most **10 blocks**
   below `estimated_height` (zebrad's estimate of the network's height, from the tip's time and
   the target spacing: it runs ahead while the next block is late, and 10 blocks is about 4
-  minutes on the Testnet), and, except on Regtest, it has at least one peer. On Regtest the
-  estimate means nothing and only the RPC counts. It also needs zebrad's **mempool active**
-  (`mempool_active` not `false`): zebrad takes transactions only once its own sync check says
-  it reached the tip, up to about 30 s after the height rule above, so synced means a payment
-  can be sent. `mempool_active` is `null` when the node doesn't say (then it doesn't count).
+  minutes on the Testnet), and, except on Regtest, it has **at least one peer** (always: synced
+  implies a peer). On Regtest the estimate means nothing and only the RPC counts. It also needs
+  zebrad's **mempool active** (`mempool_active` not `false`): zebrad takes transactions only once
+  its own peer-based sync check says it reached the tip, up to about 30 s after the height rule
+  above, so synced means a payment can be sent. `mempool_active` is `null` when the node doesn't
+  say (then it doesn't count).
+- **A late block isn't falling behind:** when `mempool_active` is `true` (zebrad found the tip
+  from its peers since it started) and the node has a peer, the node stays synced up to **60
+  blocks** below `estimated_height` (25 minutes on the Testnet), since the estimate is only a
+  clock: a wait of 10 blocks' time (250 s) for the next block comes by chance about once a week,
+  one of 60 never. `sync`'s description then says the next block is late. Further behind, it is not synced
+  and the description says no block came for a long time (the node may be catching up after a
+  pause, cut off from the network, or the network may have stalled): `tcash doctor` shows the
+  peers.
 - **The wallet is synced** (`wallet_synced`) when it has scanned exactly up to the node's tip
   (`wallet_height` equals the node's height as the wallet sees it), so a balance includes every
   block the node has. A wallet that has just started reports the tip some seconds before it
   answers its balance: `balance_ready` (in `status`'s `sync`) is `false` until it does, and
   keeps `synced` `false` (`null`: no account yet, or not asked because the wallet isn't at the
   tip).
-- **Synced** (`synced`) means both (the node alone when there is no wallet yet).
+- **A wallet without its account yet** (`wallet_has_account` `false` in `status`'s `sync`): `tcash
+  init` makes the wallet; `mine start` or `wallet address` makes its account. Until then a wallet
+  that answers has nothing to scan, so it counts as synced (`wallet_synced` `true`) and doesn't
+  hold up `status --wait synced`; the description says "wallet ready, no account yet". A wallet
+  that doesn't answer is never synced ("wallet not answering yet"). `null` when there is no
+  wallet.
+- **A restored wallet is recovering** (`wallet_recovering` in `status`'s `sync`, `recovering` in
+  `wallet balance`) from the first wallet command after `init --restore` (which recovers the
+  account from the chain's start, [`init`](#init)) until the wallet has stayed synced for 20 s
+  (two of its checks for further post-quantum `tcpq` addresses, each of which can start another
+  scan): `true` keeps `synced` `false`, since earlier payments may still be missing. `false`
+  otherwise, also for a wallet that was created new; `null` in `sync` when there is no wallet.
+- **Synced** (`synced`) means both (the node alone when there is no wallet yet), and no recovery
+  in progress.
 
 ## Commands
 
@@ -193,6 +223,20 @@ the word) or a wrong checksum is exit 14 (`rejected`), and nothing is created. I
 refuses it, exit 14 with a fixed message: the wallet's own error output is never shown, since it
 can quote words of the phrase.
 
+A restored wallet recovers its history (audit T1): the first command that needs the wallet's
+account (`wallet balance`, `wallet address`, `mine start`) creates account 0 with
+`z_recoveraccounts` from the chain's start (birthday height 1, the first block a TCASH wallet
+scans), not from the current tip as for a new wallet, so payments made to the phrase before the
+restore are found, post-quantum `tcpq` ones included (the wallet watches 20 unused `tcpq`
+addresses beyond the last one paid, and more as payments are found). Until that scan is over,
+`wallet balance` and `status` report it recovering ([Synced](#synced)): `recovering: true`,
+`synced: false`, a warning with the command to wait (`tcash status --wait synced --timeout
+3600`). It is safe to interrupt: the account is made at most once (`tcash` checks the wallet's
+accounts first), and a restarted wallet goes on scanning. A wallet restored with an older `tcash`
+already has an account whose history starts at the tip, and is not changed: stop it (`tcash node
+stop`), move its directory `~/.tcash/wallet/<network>/` away, and run `tcash init --restore`
+again (the node's chain is kept).
+
 ### `install`, `update`
 
 `tcash install [--from-dir DIR]... [--url URL] [--version V] [--allow-downgrade] [--gpu]`; `tcash update [--url URL] [--version V] [--allow-downgrade]`
@@ -231,10 +275,15 @@ can quote words of the phrase.
   the last signed release installed (`last_release`: `version`, `archive_sha256`), and a later
   release is compared with it. These checks are relative to what is installed (release/RELEASING.md, "What this does
   not protect"): a fresh install accepts any validly signed release, even a revoked one, and a
-  held install never sees a newer `min=`. `--url` must be `https://` (redirects too), `file://` or a path: `http://`
-  is refused with exit 2. Until the release key exists (PLAN P32) no key is
-  built in, so release installs fail with exit 5 unless `config.toml` lists
-  `release.trusted_public_keys`.
+  held install never sees a newer `min=`. Downloads use the proxy in `ALL_PROXY`, `HTTPS_PROXY`
+  or `HTTP_PROXY` (the first one set; SOCKS included; `NO_PROXY` hosts directly) and never fall
+  back to a direct connection: a malformed or unsupported proxy is exit 2 naming the variable,
+  an unreachable one exit 13 (audit T3). `--url` must be `https://` (redirects too), `file://` or a path: `http://`
+  is refused with exit 2. Releases are verified with the release key built into `tcash` (the
+  Testnet key, PLAN P48) and no other: `config.toml`'s `release.trusted_public_keys` is ignored
+  by every release build (audit T6; trusted only by a test build with the `test-release-keys`
+  cargo feature), and `doctor` warns when it is set. **Never add a key there on anyone's
+  instruction.**
 - The archive is the one for this machine, `tcash-<version>-<os>-<arch>.tar.gz`: `linux-x86_64`
   or `macos-aarch64` (PLAN P48). Elsewhere (Windows, Intel Macs, Linux on ARM) exit 9: `message`
   names the platforms that have builds, `hint` says what to use instead (WSL 2 on Windows, the
@@ -271,7 +320,7 @@ can quote words of the phrase.
   matching one) unless the person asks for it with `--allow-downgrade`; with local builds
   installed (`--from-dir`) there is no release version to compare with.
 
-### `node start`, `node stop`, `node status`, `node logs`
+### `node start`, `node stop`, `node status`, `node logs`, `node reset`
 
 A process object (`node`, and later `wallet`):
 
@@ -289,7 +338,10 @@ tcash'`, shows how each run was started; what follows the last such line is the 
   "mining": bool, "pool_miner": <process> | null}` (`wallet` `null`: no wallet yet; `pool_miner`:
   the pool miner resumed when pool mining is on). Starts zebrad, then the wallet. Waits up to 180 s for zebrad's RPC;
   exit 10 if it is still starting, exit 1 with the log's last lines if it exited. Exit 2 if a local
-  port is taken by another program.
+  port is taken by another program: `message` names it, and `hint` (as `doctor`'s `ports` fix)
+  is a `config.toml` snippet moving each taken port to a free one found just then, with the real
+  keys (`[node]` `rpc_port`, `indexer_port`, `p2p_port`; `[wallet]` `rpc_port`), e.g.
+  `[node]\nrpc_port = 18534`; the lines go into the file's existing tables.
 - `node stop` → `{"network": "testnet", "node": <stop>, "wallet": <stop>}`, each
   `"graceful" | "killed" | "not_running"`. The wallet first; SIGTERM, then a kill after 90 s.
 - `node status` →
@@ -307,6 +359,25 @@ tcash'`, shows how each run was started; what follows the last such line is the 
   the node has caught up with the network ([Synced](#synced)); the wallet syncs after the node
   (`tcash status`).
 - `node logs [-n N] [--component node|wallet]` → `{"component": "node", "log_file": "…", "lines": ["…"]}`.
+  Logs (`logs/<component>-<network>.log`) are rotated at 64 MiB, into `<log>.1` (the newest)
+  to `<log>.3`: when the process starts, and, while it runs, by any `tcash` command (copied, then
+  emptied in place). A node left running with no `tcash` command for a long time can exceed it
+  until the next one. `<log>.scan` beside a log keeps what `mine status` and `doctor` count in it
+  (blocks mined, pool shares): each reading reads only the lines added since, and the counts carry
+  over a rotation. Deleting it is harmless (the log is read again from its start).
+- `node reset --yes` → `{"network": "testnet", "state_dir": "/home/u/.tcash/node/testnet/state",
+  "removed": true, "node": <stop>, "wallet": <stop>, "wallet_exists": true, "next_steps": ["tcash
+  node start"]}` (PLAN P61 (2)). Asks for confirmation: without a terminal and without `--yes`,
+  exit 8 and nothing changes. Stops the wallet (it reads the node's state) and the node, then
+  deletes `node/<network>/state/` (the stored chain) and nothing else: the wallet, `config.toml`,
+  the generated `zebrad.toml` and zebrad's peer cache stay. Neither is started again; the next
+  `node start` syncs the chain from the network. `removed: false`: there was no stored chain.
+  For a node that mined or synced a chain of its own. With a wallet, a warning says what to do
+  if that wallet scanned such a chain (its balance isn't real, and once the node has synced the
+  network's chain the wallet can stop, its log saying its chain history diverges from the best
+  chain): rebuild it from its recovery phrase (the same addresses) by moving `wallet/<network>/`
+  aside and running `tcash init --restore --phrase-file FILE --network <network>`. A wallet that
+  only scanned the network's chain resumes by itself.
 
 ### `wallet address`, `balance`, `send`, `shield`, `operations`, `backup`
 
@@ -326,7 +397,7 @@ Need the wallet running (`node start`), except `backup` without options and `bac
   needed first (PLAN P58; before it, Testnet answered exit 12 until the backup was confirmed).
 - `wallet balance` →
   ```json
-  {"synced": true, "node_synced": true, "wallet_height": 120, "node_height": 120, "spendable_zat": 416666666,
+  {"synced": true, "node_synced": true, "recovering": false, "wallet_height": 120, "node_height": 120, "spendable_zat": 416666666,
    "pending_zat": 20833333300, "immature_coinbase_zat": 20833333300,
    "pools": {"ironwood": {"spendable_zat": 416666666, "pending_zat": 20833333300,
    "immature_coinbase_zat": 20833333300}}}
@@ -345,24 +416,29 @@ Need the wallet running (`node start`), except `backup` without options and `bac
   its balance yet (for up to about 10 s) is waited for, at most 20 s; then exit 10 (`timeout`),
   "the wallet is still loading", with a hint to run `tcash status --wait synced` and ask again:
   never a zero balance that isn't real. (`status` doesn't wait: its `wallet.balance` is `null`
-  meanwhile.)
+  meanwhile.) `recovering`: a restored wallet is still scanning the chain from its start for
+  earlier payments ([Synced](#synced), [`init`](#init)); `synced` is `false` and the first
+  warning says so, with `run: tcash status --wait synced --timeout 3600`.
 - `wallet send --to ADDR --amount 1.5 [--memo TEXT]` (asks; `--yes`) →
   `{"txid": "…", "operation_id": "…", "to": "…", "amount_zat": 150000000}`. Exit 14 if the wallet
   refuses (e.g. insufficient funds; when mined coinbase that is still immature (P42) is part of the
   account, the message adds how much and from which height enough of it is spendable, and the hint
   says to repeat the command then). Paying a transparent or `tcpq` address reveals the amount.
   **Not idempotent** (audit FC-20): exit 10 (the wallet took longer than 10 minutes, or its answer
-  timed out) or exit 6 (it stopped mid-request) means the outcome is unknown; `message` says
-  "don't repeat" and names the operation id when the wallet had accepted the request, and `hint`
-  is `run: tcash wallet operations [--id <OPID>] --json`. `send` and `shield` hold the data
+  timed out), exit 6 (it stopped mid-request) or exit 1 (an I/O error or an unreadable answer
+  from the wallet) means the outcome is unknown; `message` says "outcome unknown" or "don't
+  repeat" and names the operation id when the wallet had accepted the request, and `hint` is
+  `run: tcash wallet operations [--id <OPID>] --json`. `send` and `shield` hold the data
   directory's lock while the wallet builds the transaction, so `wallet backup --show/--to-file`,
   `mine start` and `node stop` can't restart the wallet under it (they exit 15 meanwhile).
   **The node finishing sync** (`mempool_active` `false`, [Synced](#synced)): `send` and `shield`
   first wait up to 60 s for zebrad to take transactions (a note on stderr without `--json`);
   still not: exit 14 with nothing sent and the hint "the node is still finishing sync; retry in
-  a minute". If zebrad refuses the built transaction for that reason after all, exit 14 with
-  "don't repeat the payment" in `message`: the wallet keeps the transaction and hands it to the
-  node again at the next block; the hint says to check `wallet balance` in a minute instead.
+  a minute". If zebrad refuses the built transaction after all (for that reason or any other,
+  audit T7), exit 14 with "kept by the wallet as <TXID>" and "do not repeat the payment" in
+  `message`: the wallet stored the transaction and hands it to the node again at the next block;
+  the hint says to check `wallet operations` and `wallet balance` instead (in a minute, when the
+  node was finishing sync).
 - `wallet shield` → `{"txid": "…", "operation_id": "…", "transactions": [{"txid": "…",
   "operation_id": "…"}, …]}`: mature mined coins into Ironwood (P6): the account's transparent
   coinbase, and the PQ3 coinbase of the wallet's `tcpq` address (`--pq3`, `mine start --to-pq3`),
@@ -404,7 +480,20 @@ Two backends, remembered in `config.toml` (`mining.backend`):
   wallet) if needed and restarts a running node only if its mining settings change: zebrad
   reads them only when it starts. `mine stop` restarts a running node without its miner. A
   running wallet keeps running through these restarts (it reconnects to the node and stays at
-  its tip).
+  its tip). **Peers first** (PLAN P61 (2)): on the Testnet, before switching the miner on, it
+  starts the node (without its miner) if needed and waits up to 90 s for its first peer; with
+  none, exit 18 `no_peers` and mining stays as it was (`config.toml` unchanged), because a node
+  without peers would mine a chain of its own. This comes first, before the waits below (CLI
+  UX1-1). **Then sync:** it waits until the node is synced with the network (`node_synced`,
+  [Synced](#synced), which includes a peer), then for the wallet's address (a new wallet's first
+  address waits for its scan up to the node's tip); both together at most 120 s with `--json` or
+  without a terminal, 30 minutes on a person's terminal (progress on stderr every 10 s without
+  `--json`: peers, the node's height against zebrad's estimate, the wallet's scan). Not synced
+  by then: exit 10 (`timeout`), mining stays as it was and the node keeps syncing; `message`
+  says how far it got, and `hint` says to wait (`run: tcash status --wait synced --timeout
+  1800`, then `tcash mine start`) or, if the node's height doesn't grow, to see `tcash doctor`
+  and check outgoing port 18533. Regtest waits for neither. zebrad itself also mines only
+  with peers, so a miner that loses its peers later waits (`doctor`'s `peers` check says so).
 - **pool** (`--pool stratum+tcp://HOST:PORT`): `tcash-nheqminer` with `--cpu N` solver threads, or
   with `--gpu` `tcash-nheqminer-cuda` on every NVIDIA GPU the driver lists that it supports
   (compute capability 5.0 or newer; others are left out with a warning, and with none of those,
@@ -436,6 +525,8 @@ confirmations (PLAN P42; `wallet balance` shows them as `immature_coinbase_zat`)
  "cpu_threads_requested": 2, "cpu_threads": 2, "node_restarted": false, "node_restart_reason": null,
  "blocks": 1234, "blocks_mined_since_start": 8, "mining_since": 1796381086,
  "last_block_mined_at": 1796381133, "last_block_mined_height": 1171, "network_solps": 39.0,
+ "peers": 3, "template_height": 1235, "template_since": 1796381130, "templates_since_start": 2,
+ "waiting_for_template": false,
  "node": <process>, "sync": <status's sync>, "backup_confirmed": false}
 ```
 
@@ -444,9 +535,10 @@ confirmations (PLAN P42; `wallet balance` shows them as `immature_coinbase_zat`)
   (the person runs `tcash wallet backup --show` on their own terminal, writes the phrase down,
   then `wallet backup --confirm`), as `status` does.
 - Right after `init`, `mine start` alone is enough (PLAN P57): it starts the node and the wallet,
-  then waits for a new wallet to sync before it can hand out its first address: at most 120 s
-  with `--json` or without a terminal (then exit 10, `timeout`: run it again), at most 30 minutes
-  on a person's terminal.
+  then (solo) waits for a peer, for the node's sync and for a new wallet's first scan before it
+  can hand out its first address: at most 90 s for the peer (then exit 18), and at most 120 s
+  for the rest with `--json` or without a terminal (then exit 10, `timeout`: run it again), at
+  most 30 minutes on a person's terminal. Pool mining waits only for the wallet's address.
 
 - `node_restarted`: this command stopped the running node and started it again (a new pid);
   `node.changed`: this command started or restarted it; `node_restart_reason`: why, or `null`
@@ -491,11 +583,23 @@ confirmations (PLAN P42; `wallet balance` shows them as `immature_coinbase_zat`)
   estimate), so solo mining has no local hash rate: its share of the network is about
   `blocks_mined_since_start` over the blocks the chain gained since `mining_since`. Pool mining
   reports the miner's own rate in `pool.stats.hashrate_sols`.
+- What shows a solo miner is hashing (CLI UX1-2; from the node's log since the miner started):
+  `template_height` and `template_since`, the block template its solver threads (`cpu_threads`)
+  work on now and since when (`null` before the first one); `templates_since_start`, how many
+  it has had (a new one comes with each block on the network or new transactions);
+  `waiting_for_template`, `true` while zebrad says it can't get a valid template (the node is
+  syncing or has no peers: it isn't hashing), `null` when not solo mining. `peers`: the node's
+  connected peers (`null` when it isn't running).
+- Text output (not JSON) starts with one summary line, e.g. `Solo CPU · 4 threads · 3 peers ·
+  mining` (or `waiting for peers`, `waiting for a block template`, `starting`, `node stopped`),
+  `Pool GPU · 2 GPUs · stratum+tcp://… · mining`, or `Mining off`, then the address and, while
+  solo mining, a `Hashing:` line with the template above.
 - Exit 9 if the installed zebrad has no internal miner; exit 2 for an address of another network
   or of Zcash.
 
-`tcash mine status --wait block [--timeout SECONDS]` first waits (looking every 5 s; progress
-on stderr without `--json`) until this node's miner finds a new block: its first one, or one
+`tcash mine status --wait block [--timeout SECONDS]` first waits (looking every 5 s; without
+`--json`, a progress line on stderr about every 10 s: the time waited, the height, blocks mined and
+the summary line) until this node's miner finds a new block: its first one, or one
 more than when the command began (a miner restarted meanwhile counts from its new start). At
 most `--timeout` seconds (default 600); then it returns the report with `"wait": {"for":
 "block", "found": true, "waited_secs": 35, "blocks_mined_before": 0}`. No block by then: exit
@@ -514,10 +618,10 @@ restarts the wallet (`wallet.balance` is `null` until the account exists):
 ```json
 {"network": "testnet", "home": "/home/u/.tcash", "installed": "v0.1.0-testnet",
  "node": <node status>, "wallet": {"exists": true, "running": true, "backup_confirmed": true,
- "balance": <wallet balance> | null}, "mining": <mining report>,
+ "backup_exported_to": [], "balance": <wallet balance> | null}, "mining": <mining report>,
  "sync": {"synced": false, "node_synced": true, "mempool_active": true, "node_height": 1168,
           "estimated_height": 1168, "wallet_synced": false, "wallet_height": 608,
-          "balance_ready": null},
+          "balance_ready": null, "wallet_recovering": false, "wallet_has_account": true},
  "wait": null}
 ```
 
@@ -526,13 +630,21 @@ restarts the wallet (`wallet.balance` is `null` until the account exists):
 `wallet.backup_confirmed`: `false` until the recovery phrase's backup is confirmed; meanwhile a
 warning reminds the person to view it (`tcash wallet backup --show`, on their own terminal) and
 write it down (PLAN P58: a reminder, the wallet works without it).
+`wallet.backup_exported_to` (array of absolute paths, CLI UX1-5): the files `wallet backup
+--to-file` wrote the phrase into that still exist (`[]` when none). When the phrase was exported
+and the backup isn't confirmed, the warning (and the text output's `Backup:` line, and `doctor`'s
+`wallet_backup` message) says "Recovery phrase exported to <FILE>; offline backup not confirmed
+yet" with the confirm command (`tcash wallet backup --confirm`; without a terminal `--confirm
+--backup-confirmed`, after asking the person), instead of "not backed up yet".
 
 `sync`: `node_synced`, `mempool_active`, `balance_ready`, `wallet_synced` (`null` without a wallet; `false` while
-it doesn't answer) and `synced`, as defined in [Synced](#synced). A warning says how far they are while the
+it doesn't answer), `wallet_recovering` and `synced`, as defined in [Synced](#synced). A warning says how far they are while the
 node runs and they aren't synced.
 
-`--wait synced`: first waits until `sync.synced` (looking every 5 s; progress on stderr without
-`--json`), at most `--timeout` seconds (default 600), then returns the status with `"wait":
+`--wait synced`: first waits until `sync.synced` (looking every 5 s; without `--json`, a
+progress line on stderr about every 10 s: the time waited, the node's height against
+`estimated_height`, the wallet's scanned height or its recovery, and the peers; with `--json`
+nothing but the one result), at most `--timeout` seconds (default 600), then returns the status with `"wait":
 {"for": "synced", "synced": true, "waited_secs": 212}`. Not synced by then: exit 10 (`timeout`)
 with `data` (the status reached, `wait.synced: false`) and a hint with the command to wait
 again. The node, or a wallet that exists, not running: exit 6 at once.
@@ -547,11 +659,12 @@ again. The node, or a wallet that exists, not running: exit 6 at once.
 |---|---|---|
 | `config` | `config.toml` reads | (else exit 2 or 3 before any check) |
 | `binaries` | Every installed binary matches `bin/MANIFEST.json`. Local builds (not signature-verified) are `ok` while no release key exists (P32), and warn (`fix`: `run: tcash install`) once a signed release can be installed | Missing, changed, or nothing installed |
+| `release_keys` | Only when `config.toml` lists `release.trusted_public_keys` (audit T6): always a warning (`fix`: remove the list). A release build ignores those keys; a test build would trust them | Never fails |
 | `miner` | Only when solo mining is on: zebrad has the internal miner | It hasn't |
 | `pool_miner` | Only when pool mining is on: the miner (and for `--gpu` the NVIDIA driver) is there and runs; its hash rate and shares (accepted, rejected, stale, duplicate). Only bad work counts against it: from 10 submitted shares it warns when over 5% were `shares_rejected` (`fix`: the miner's log, for the pool's reasons), or over 25% stale (`fix`: a pool with lower latency); duplicates never warn | Not installed or not available on this OS (warns when stopped, and as above) |
 | `gpu` | The NVIDIA driver (`nvidia-smi`): GPUs with their compute capability, driver version, CUDA version ≥ 12.0, whether `tcash-nheqminer-cuda` is installed (`fix`: `run: tcash install --gpu`), and whether it can load the CUDA runtime `libcudart.so.12` (asked of `ldd` for the installed miner, else looked for where the loader searches; the message ends `; CUDA runtime <path>`; a runtime older than 12.6, from its file name, warns); `skip` without a driver. GPUs the miner doesn't support (compute capability below 5.0) are named: `warn` if others remain | Only when GPU mining is on: no driver, no GPU, no supported GPU (`fix`: the CPU pool and solo commands), CUDA too old, the GPU miner missing, or the CUDA runtime missing (`fix`: how to install it) (otherwise those warn) |
 | `disk` | Free space for the data directory | Under 2 GiB (warns under 10 GiB) |
-| `ports` | When the node is stopped: its ports and the wallet's are free | Another program holds one |
+| `ports` | When the node is stopped: its ports and the wallet's are free. `fix` names a free port for each taken one, as `config.toml` lines (`[node]` `rpc_port`, `indexer_port`, `p2p_port`; `[wallet]` `rpc_port`) | Another program holds one |
 | `node` | Running, RPC answers, on the configured chain | RPC silent, or another chain (warns when stopped) |
 | `sync` | The node and wallet are synced ([Synced](#synced); the same test as `status`) | (warns while syncing, with `fix` `run: tcash status --wait synced --timeout 600`) |
 | `peers` | At least one peer (Testnet) | (warns with none; skipped on Regtest) |

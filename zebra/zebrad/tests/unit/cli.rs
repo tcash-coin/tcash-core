@@ -93,6 +93,11 @@ fn help_no_args() -> Result<()> {
     // Make sure we are in help by looking for the usage string
     output.stdout_line_contains("Usage:")?;
 
+    // TCASH (audit S19): the author is TCASH's, not the Zcash Foundation.
+    output.stdout_line_contains("TCASH developers")?;
+    let stdout = String::from_utf8_lossy(&output.output.stdout);
+    assert!(!stdout.contains("Zcash Foundation"), "{stdout}");
+
     Ok(())
 }
 

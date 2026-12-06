@@ -54,7 +54,7 @@
         "node": ">=18"
     },
     "scripts": {
-        "test": "node tests/paymentProcessor.js && node tests/tcash.js",
+        "test": "node tests/paymentProcessor.js && node tests/tcash.js && node tests/timeShareTracker.js && node tests/websiteSecurity.js && node tests/roundRetention.js && node tests/cliListener.js && node tests/websiteHardening.js",
         "start": "LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$PWD/node_modules/stratum-pool/node_modules/equihashverify/build/Release/:$PWD/node_modules/equihashverify/build/Release/ node init.js"
     }
 }

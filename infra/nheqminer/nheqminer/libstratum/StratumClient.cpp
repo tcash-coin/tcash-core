@@ -143,7 +143,9 @@ void StratumClient<Miner, Job, Solution>::connect()
     if (error) {
 		BOOST_LOG_CUSTOM(error) << "Could not connect to stratum server " <<
 			p_active->host << ":" << p_active->port << ", " << error.message();
-        reconnect();
+        // TCASH (CHANGES POOL-12): one wait per failed attempt, in workLoop's handler (upstream
+        // waited here and again when the next read on the closed socket threw).
+        throw boost::system::system_error(error);
     } else {
 		BOOST_LOG_CUSTOM(info) << "Connected!";
         m_connected = true;
@@ -153,10 +155,16 @@ void StratumClient<Miner, Job, Solution>::connect()
 			<< p_active->host << "\",\""
 			<< p_active->port << "\"]}\n";
 		std::string sss = ss.str();
-        std::ostream os(&m_requestBuffer);
-		os << sss;
 		BOOST_LOG_CUSTOM(trace) << "Sending: " << sss;
-        write(m_socket, m_requestBuffer);
+		{
+			std::lock_guard<std::mutex> lock(x_write);
+			// TCASH (CHANGES POOL-12): nothing from the previous connection carries over.
+			m_requestBuffer.consume(m_requestBuffer.size());
+			m_responseBuffer.consume(m_responseBuffer.size());
+			std::ostream os(&m_requestBuffer);
+			os << sss;
+			write(m_socket, m_requestBuffer);
+		}
 
 		m_share_id = 4;
     }
@@ -180,6 +188,7 @@ void StratumClient<Miner, Job, Solution>::reconnect()
     //m_socket.close(); // leads to crashes on Linux
     m_authorized = false;
     m_connected = false;
+    if (!m_running) return;
 
     if (!m_failover.host.empty()) {
         m_retries++;
@@ -197,9 +206,15 @@ void StratumClient<Miner, Job, Solution>::reconnect()
         }
     }
 
-	BOOST_LOG_CUSTOM(info) << "Reconnecting in 3 seconds...";
-    boost::asio::deadline_timer timer(*m_io_service, boost::posix_time::seconds(3));
-    timer.wait();
+	// TCASH (CHANGES POOL-12): exponential backoff (3 s, 6 s, ... 60 s by default), so a pool
+	// that is down or refusing us is retried for ever without hammering it.
+	const std::chrono::milliseconds delay = m_reconnectDelay;
+	m_reconnectDelay = std::min(m_reconnectDelay * 2, m_reconnectMax);
+	BOOST_LOG_CUSTOM(info) << "Reconnecting in " << (delay.count() / 1000.0) << " seconds...";
+	const auto until = std::chrono::steady_clock::now() + delay;
+	while (m_running && std::chrono::steady_clock::now() < until)
+		std::this_thread::sleep_for(std::min(std::chrono::milliseconds(100),
+			std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now())));
 }
 
 template <typename Miner, typename Job, typename Solution>
@@ -213,9 +228,12 @@ void StratumClient<Miner, Job, Solution>::disconnect()
 		BOOST_LOG_CUSTOM(info) << "Stopping miner";
         p_miner->stop();
     }
-    m_socket.close();
+    boost::system::error_code ignored;
+    m_socket.close(ignored);
     //m_io_service.stop();
-    if (m_work) {
+    // TCASH (CHANGES POOL-12): called from the work thread itself, joining would throw
+    // (resource_deadlock_would_occur); that thread ends on its own once m_running is false.
+    if (m_work && m_work->get_id() != std::this_thread::get_id()) {
         m_work->join();
         m_work.reset();
     }
@@ -323,8 +341,9 @@ void StratumClient<Miner, Job, Solution>::processReponse(const Object& responseO
 			ss << "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\""
 			   << p_active->user << "\",\"" << p_active->pass << "\"]}\n";
 			std::string sss = ss.str();
-			os << sss;
 			BOOST_LOG_CUSTOM(trace) << "Sending: " << sss;
+			std::lock_guard<std::mutex> lock(x_write);
+			os << sss;
             write(m_socket, m_requestBuffer);
         }
         break;
@@ -336,16 +355,22 @@ void StratumClient<Miner, Job, Solution>::processReponse(const Object& responseO
 			m_authorized = valRes.get_bool();
 		}
 		if (!m_authorized) {
-			BOOST_LOG_CUSTOM(error) << "Worker not authorized: " << p_active->user;
-			disconnect();
-			return;
+			// TCASH (CHANGES POOL-12): upstream stopped the miner here and the process exited
+			// with status 0, with nothing to restart it. A pool can refuse a worker for a while
+			// (restarting, a connection cap, a ban), so log it and reconnect with backoff.
+			BOOST_LOG_CUSTOM(error) << "Worker not authorized: " << p_active->user << "; retrying";
+			boost::system::error_code ignored;
+			m_socket.close(ignored);
+			throw std::runtime_error("authorization refused");
 		}
 		BOOST_LOG_CUSTOM(info) << "Authorized worker " << p_active->user;
+		m_reconnectDelay = m_reconnectInitial;
 
 		ss << "{\"id\":3,\"method\":\"mining.extranonce.subscribe\",\"params\":[]}\n";
 		std::string sss = ss.str();
-		os << sss;
 		BOOST_LOG_CUSTOM(trace) << "Sending: " << sss;
+		std::lock_guard<std::mutex> lock(x_write);
+		os << sss;
 		write(m_socket, m_requestBuffer);
 
 		break;
@@ -408,10 +433,25 @@ bool StratumClient<Miner, Job, Solution>::submit(const Solution* solution, const
 	stream << "\",\"" << strHex.substr(64);
 	stream << "\"]}\n";
 	std::string json = stream.str();
-	std::ostream os(&m_requestBuffer);
-	os << json;
 	BOOST_LOG_CUSTOM(trace) << "Sending: " << json;
-	write(m_socket, m_requestBuffer);
+	// TCASH (CHANGES POOL-12): submit runs on a solver thread. If the pool dropped us, the write
+	// throws; uncaught there it terminated the process. The share is lost (its job is stale
+	// after a reconnect anyway) and the reader thread reconnects.
+	try {
+		std::lock_guard<std::mutex> lock(x_write);
+		// Not before authorization either: the pool counts an unauthorized submit as a bad share.
+		if (!m_connected || !m_authorized) {
+			BOOST_LOG_CUSTOM(warning) << "Not connected; dropping share #" << id;
+			return false;
+		}
+		std::ostream os(&m_requestBuffer);
+		os << json;
+		write(m_socket, m_requestBuffer);
+	} catch (const std::exception& e) {
+		BOOST_LOG_CUSTOM(warning) << "Could not submit share #" << id << ": " << e.what();
+		m_requestBuffer.consume(m_requestBuffer.size());
+		return false;
+	}
 
 	return true;
 }

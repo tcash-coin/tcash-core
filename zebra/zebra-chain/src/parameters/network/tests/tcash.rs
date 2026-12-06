@@ -389,11 +389,75 @@ fn tcash_activation_heights() {
     }
 }
 
+/// The last checkpoint in TCASH Testnet's shipped list, and the tip of the chain it was generated
+/// from (PLAN I9: a checkpoint above genesis needs a recorded validation run). Generated
+/// 2026-12-05 with `tools/tcash-testnet-checkpoints.py --explorer` at tip 7,557, with every
+/// chain link from genesis checked (CHANGES T5-CKPT). Regenerating the file means updating these
+/// and recording the new run in CHANGES.md.
+const TCASH_TESTNET_LAST_CHECKPOINT: (u32, &str) = (
+    6_800,
+    "00079b78a6e8910fddaaa05634af04ad41ed53cd75f01dce6d89a416b3c5d54a",
+);
+const TCASH_TESTNET_CHECKPOINTS_GENERATED_AT_TIP: u32 = 8_106;
+
+/// Audit T5: TCASH Testnet ships a checkpoint list (upstream's format and spacing) that starts at
+/// its genesis, is strictly increasing, stays at least `MAX_BLOCK_REORG_HEIGHT` below the tip it
+/// was generated at, and ends at the recorded validation run's last checkpoint.
 #[test]
-fn tcash_checkpoints_are_genesis_only() {
+fn tcash_testnet_checkpoints_are_the_shipped_list() {
+    use crate::parameters::{
+        checkpoint::constants::MAX_CHECKPOINT_HEIGHT_GAP, constants::MAX_BLOCK_REORG_HEIGHT,
+    };
+
     let _init_guard = zebra_test::init();
 
-    for network in Network::iter_tcash() {
+    let network = Network::new_tcash_testnet();
+    let checkpoints: Vec<_> = network.checkpoint_list().iter_cloned().collect();
+
+    assert_eq!(
+        checkpoints.first(),
+        Some(&(Height(0), network.genesis_hash()))
+    );
+    assert_eq!(
+        network.genesis_hash().to_string(),
+        "01b75ead243807526a8a7fd722bef3a50dc00992ae79169d42b05e063d2c0ac0"
+    );
+    for pair in checkpoints.windows(2) {
+        let ((low, _), (high, _)) = (pair[0], pair[1]);
+        assert!(low < high, "{low:?} < {high:?}");
+        assert!(
+            high.0 - low.0 <= MAX_CHECKPOINT_HEIGHT_GAP as u32,
+            "{low:?}..{high:?} is within zebra-checkpoints' gap"
+        );
+    }
+
+    let (last_height, last_hash) = TCASH_TESTNET_LAST_CHECKPOINT;
+    assert_eq!(
+        checkpoints.last(),
+        Some(&(Height(last_height), last_hash.parse().expect("valid hash")))
+    );
+    assert!(last_height + MAX_BLOCK_REORG_HEIGHT <= TCASH_TESTNET_CHECKPOINTS_GENERATED_AT_TIP);
+
+    // Checkpoint sync covers the whole list; the mandatory checkpoint is still genesis.
+    assert_eq!(network.checkpoint_list().max_height(), Height(last_height));
+    assert_eq!(network.mandatory_checkpoint_height(), Height(0));
+
+    // The parameters carry the same list that `checkpoint_list()` returns.
+    let Network::Tcash(params) = &network else {
+        unreachable!("new_tcash_testnet is a TCASH network")
+    };
+    assert_eq!(
+        params.testnet_parameters().checkpoints(),
+        network.checkpoint_list()
+    );
+}
+
+/// TCASH Mainnet (no chain yet) and TCASH Regtest keep genesis-only checkpoint lists.
+#[test]
+fn tcash_mainnet_and_regtest_checkpoints_are_genesis_only() {
+    let _init_guard = zebra_test::init();
+
+    for network in [Network::new_tcash_mainnet(), Network::new_tcash_regtest()] {
         let checkpoints = network.checkpoint_list();
         assert_eq!(
             checkpoints.iter_cloned().collect::<Vec<_>>(),

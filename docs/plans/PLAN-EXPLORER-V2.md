@@ -65,10 +65,10 @@ animation.
 3. **One host, networks as path prefixes** (owner, 2026-12-04, superseding separate hostnames): the explorer is
    `https://explorer.<domain>`; **Testnet at `/testnet/...`** (e.g. `/testnet/block/123`), Mainnet at the root once it
    launches (until then `/` redirects to `/testnet`), with a Mainnet | Testnet toggle. Browser API and live feed:
-   `https://explorer.<domain>/testnet/api/v2/...` and `wss://explorer.<domain>/testnet/api/v2/live`. The front end is
-   Astro with server-side rendering on Cloudflare Workers; its Worker strips the `/testnet` prefix and proxies (incl.
-   WebSocket upgrades) to the Testnet backend's own origin, **`testnet-explorer.<domain>`** (no path prefix there),
-   forwarding the browser's `Origin`, so the backend's allowed WebSocket origin is `https://explorer.<domain>`.
+   `https://explorer.<domain>/testnet/api/v2/...` and `wss://explorer.<domain>/testnet/api/v2/live`. The backend
+   serves its API without a network prefix; a reverse proxy in front of it strips the `/testnet` prefix and forwards
+   requests (including WebSocket upgrades) to the configured upstream. Set the backend's `--ws-allowed-origin` to the
+   public origin the browser sees (here `https://explorer.<domain>`).
 4. **SQLite** to start.
 
 ## 6. Questions (asked and answered in §6a)

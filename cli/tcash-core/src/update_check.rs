@@ -20,7 +20,8 @@
 //! - **Off:** `update_check = false` in `config.toml`, or `TCASH_NO_UPDATE_CHECK=1`
 //!   ([`names::NO_UPDATE_CHECK_ENV`]). A check reveals this computer's IP address to the release
 //!   host (GitHub) and that it runs `tcash`. It goes through the proxy in `ALL_PROXY`,
-//!   `HTTPS_PROXY` or `HTTP_PROXY`, if set, like `tcash install`.
+//!   `HTTPS_PROXY` or `HTTP_PROXY` (SOCKS included), if set, like `tcash install`; a proxy that
+//!   is malformed or unreachable means no check, never a direct connection (audit T3).
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -135,11 +136,12 @@ pub fn start(home: Home) -> Option<Check> {
     let deadline = Instant::now() + TIMEOUT;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let agent: ureq::Agent = install::download_config()
-            .timeout_global(Some(TIMEOUT))
-            .build()
-            .into();
-        let _ = tx.send(check(&home, crate::now(), &agent));
+        // A malformed proxy: no check at all, never a direct connection (audit T3).
+        let notice = install::download_config().ok().and_then(|c| {
+            let agent: ureq::Agent = c.timeout_global(Some(TIMEOUT)).build().into();
+            check(&home, crate::now(), &agent)
+        });
+        let _ = tx.send(notice);
     });
     Some(Check { rx, deadline })
 }
@@ -253,7 +255,12 @@ mod tests {
     const BINS: &[&str] = &["zebrad", "tcash-wallet", "tcash-wallet-zebra"];
 
     fn agent() -> ureq::Agent {
-        install::download_config()
+        agent_with(|_| None)
+    }
+
+    fn agent_with(var: impl Fn(&str) -> Option<String>) -> ureq::Agent {
+        install::download_config_with(var)
+            .unwrap()
             .timeout_global(Some(Duration::from_millis(500)))
             .build()
             .into()
@@ -449,5 +456,31 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
         assert!(cache(&home).last_error.is_some());
         assert_eq!(cache(&home).checked_at, 1_800_000_000);
+    }
+
+    /// Audit T3 (external MD-01): with a SOCKS proxy set but unreachable, the check fails
+    /// quietly and the release host never sees a direct connection.
+    #[test]
+    fn a_set_but_unreachable_proxy_never_connects_directly() {
+        let release_host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        release_host.set_nonblocking(true).unwrap();
+        let port = release_host.local_addr().unwrap().port();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let d = tempfile::tempdir().unwrap();
+        let (home, _) = installed(
+            d.path(),
+            "v0.1.0-test",
+            &format!("https://127.0.0.1:{port}/"),
+        );
+        let proxy = format!("socks5h://127.0.0.1:{dead_port}");
+        let agent = agent_with(|k| (k == "ALL_PROXY").then(|| proxy.clone()));
+        assert_eq!(check(&home, 1_800_000_000, &agent), None);
+        assert!(cache(&home).last_error.is_some());
+        assert!(matches!(
+            release_host.accept(),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+        ));
     }
 }

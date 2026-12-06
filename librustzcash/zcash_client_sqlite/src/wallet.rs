@@ -188,6 +188,7 @@ pub(crate) mod locking;
 pub(crate) mod orchard;
 pub(crate) mod sapling;
 pub(crate) mod scanning;
+pub(crate) mod tcash_address_requests;
 #[cfg(feature = "transparent-inputs")]
 pub(crate) mod transparent;
 
@@ -1358,7 +1359,7 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
     };
 
     let chain_tip_height = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
-    upsert_address(
+    let address_id = upsert_address(
         conn,
         params,
         account.internal_id(),
@@ -1367,6 +1368,8 @@ pub(crate) fn get_next_available_address<P: consensus::Parameters, C: Clock>(
         Some(chain_tip_height),
         true,
     )?;
+    // TCASH (WR5): a caller asked for this address.
+    tcash_address_requests::record_request(conn, address_id, &addr)?;
 
     Ok(Some((addr, diversifier_index)))
 }
@@ -6404,7 +6407,7 @@ pub mod testing {
 }
 
 #[cfg(test)]
-mod tcash_tests;
+pub(crate) mod tcash_tests;
 
 #[cfg(test)]
 mod tests {

@@ -39,13 +39,37 @@ fn backup_confirmed(home: &Home, n: Network) -> Option<bool> {
     })
 }
 
-/// The reminder `status`, `mine start` and `doctor` keep showing until the backup is confirmed
-/// (PLAN P58: a reminder, not a gate).
-fn backup_reminder() -> String {
+/// The reminder `status` and `mine start` keep showing until the backup is confirmed (PLAN P58:
+/// a reminder, not a gate; [`wallet::WalletState::backup_reminder`]). `None` without a wallet or
+/// once confirmed.
+fn backup_reminder(home: &Home, n: Network) -> Option<String> {
+    if !wallet::exists(home, n) {
+        return None;
+    }
+    wallet::WalletState::load(home, n)
+        .unwrap_or_default()
+        .backup_reminder()
+}
+
+/// Whether `wallet backup --to-file` exported the recovery phrase.
+fn phrase_exported(home: &Home, n: Network) -> bool {
+    wallet::WalletState::load(home, n).is_ok_and(|s| !s.phrase_files.is_empty())
+}
+
+/// After `node reset`, what to do about a wallet that may have scanned a chain of the node's own
+/// (PLAN P61 (2)). `node reset` keeps the wallet as it is: a wallet that only ever scanned the
+/// network's chain resumes by itself once the node has synced again.
+fn reset_wallet_warning(home: &Home, n: Network) -> String {
     format!(
-        "the recovery phrase is not backed up yet: the person views it on their own terminal ({}), writes it down, then: {}",
+        "the wallet was kept as it is. If this node mined or synced a chain of its own (it had no peers, or the balance isn't on the explorer), the wallet scanned that chain and its balance isn't real: once the node has synced the network's chain, the wallet can stop (its log, {}, says its chain history diverges from the best chain). Then rebuild it from its recovery phrase, with the same addresses: view the phrase on your own terminal ({}) and write it down, run {}, move {} aside (keep it), then run {}. A wallet that only scanned the network's chain needs nothing",
+        names::cmd("node logs --component wallet"),
         names::cmd("wallet backup --show"),
-        names::cmd("wallet backup --confirm")
+        names::cmd("node stop"),
+        home.wallet_dir(n).display(),
+        names::cmd(&format!(
+            "init --restore --phrase-file <FILE> --network {}",
+            n.as_str()
+        ))
     )
 }
 
@@ -370,6 +394,37 @@ pub fn node(ui: &Ui, home: &Home, c: NodeCmd) -> Result<Done, Error> {
                 failure: None,
             })
         }
+        NodeCmd::Reset => {
+            ui.confirm(&format!(
+                "Delete the {} chain this node has stored ({}) and sync it again from the network? The wallet and config.toml are kept.",
+                config.network.display_name(),
+                home.node_state_dir(config.network).display()
+            ))?;
+            let _lock = DirLock::acquire(&home.lock_file())?;
+            ui.progress("stopping the node and the wallet…");
+            let r = node::reset(home, &config)?;
+            let mut text = if r.removed {
+                format!(
+                    "Node state deleted ({}). The node and the wallet are stopped.",
+                    r.state_dir
+                )
+            } else {
+                "The node had no stored chain: nothing to delete. The node and the wallet are stopped."
+                    .to_string()
+            };
+            text.push_str(&format!(
+                "\nNext: {} (it syncs the chain again; check it has peers: {})",
+                names::cmd("node start"),
+                names::cmd("doctor")
+            ));
+            let mut warnings = vec![];
+            if r.wallet_exists {
+                warnings.push(reset_wallet_warning(home, config.network));
+            }
+            let mut data = serde_json::to_value(&r).expect("serializes");
+            data["next_steps"] = json!([names::cmd("node start")]);
+            Ok(Done::new(data, text).warn(warnings))
+        }
         NodeCmd::Logs { lines, component } => {
             let c = match component {
                 LogComponent::Node => Component::Node,
@@ -465,7 +520,17 @@ pub fn wallet(ui: &Ui, home: &Home, c: WalletCmd) -> Result<Done, Error> {
         WalletCmd::Balance => {
             let mut b = wallet::balance(home, &config)?;
             let mut warnings = std::mem::take(&mut b.warnings);
-            if !b.wallet_scanned_to_tip() {
+            if b.recovering {
+                warnings.insert(
+                    0,
+                    format!(
+                        "the wallet is recovering the restored wallet's history (scanned {} of the node's {}): it scans the chain from its start for earlier payments, so the amounts are incomplete until it is done; to wait for it, run: {}",
+                        b.wallet_height.map(|h| h.to_string()).unwrap_or("?".into()),
+                        b.node_height.map(|h| h.to_string()).unwrap_or("?".into()),
+                        names::cmd("status --wait synced --timeout 3600")
+                    ),
+                );
+            } else if !b.wallet_scanned_to_tip() {
                 warnings.insert(
                     0,
                     format!(
@@ -504,7 +569,13 @@ pub fn wallet(ui: &Ui, home: &Home, c: WalletCmd) -> Result<Done, Error> {
                     coins(p.pending_zat)
                 ));
             }
-            if !b.wallet_scanned_to_tip() {
+            if b.recovering {
+                text.push_str(&format!(
+                    "\n(recovering the restored wallet's history: {} of {}; amounts incomplete)",
+                    b.wallet_height.map(|h| h.to_string()).unwrap_or("?".into()),
+                    b.node_height.map(|h| h.to_string()).unwrap_or("?".into())
+                ));
+            } else if !b.wallet_scanned_to_tip() {
                 text.push_str(&format!(
                     "\n(the wallet is still syncing: {} of {})",
                     b.wallet_height.map(|h| h.to_string()).unwrap_or("?".into()),
@@ -781,6 +852,7 @@ fn phrase_files_warning(left: &[String]) -> String {
 
 pub fn mine(ui: &Ui, home: &Home, c: MineCmd) -> Result<Done, Error> {
     let mut config = Config::load(home)?;
+    let network = config.network;
     let describe = |r: &mining::MiningReport| {
         let pool = match &r.pool {
             Some(p) => format!(
@@ -822,17 +894,13 @@ pub fn mine(ui: &Ui, home: &Home, c: MineCmd) -> Result<Done, Error> {
             ),
             (None, _, _) => String::new(),
         };
+        let hashing = r.hashing(now).map(|h| format!("\n{h}")).unwrap_or_default();
         format!(
-            "Mining: {}{}\nAddress: {}\nHeight: {}, blocks mined since the node started: {}{solo}{pool}",
-            match (r.active, r.enabled, &r.pool) {
-                (true, _, None) => "on (solo, CPU, zebrad's internal miner)",
-                (true, _, Some(_)) => "on (pool)",
-                (false, true, None) => "on, but the node is not running",
-                (false, true, Some(_)) => "on, but the pool miner is not running",
-                (false, false, _) => "off",
-            },
+            "{}{}\nAddress: {}\nHeight: {}, blocks mined since the node started: {}{solo}{hashing}{pool}",
+            // CLI UX1-2: one summary line first.
+            r.summary(network),
             match &r.node_restart_reason {
-                Some(why) => format!(" ({why})"),
+                Some(why) => format!("\n({why})"),
                 None => String::new(),
             },
             r.address.as_deref().unwrap_or("-"),
@@ -859,7 +927,7 @@ pub fn mine(ui: &Ui, home: &Home, c: MineCmd) -> Result<Done, Error> {
             };
             let _lock = DirLock::acquire(&home.lock_file())?;
             ui.progress(
-                "starting to mine… (the node and wallet start if needed; a new wallet syncs first, which can take a few minutes)",
+                "starting to mine… (the node and wallet start if needed; solo mining waits up to 90 s for the node's first peer, then for the node to sync with the network and a new wallet's first scan, which can take a few minutes)",
             );
             let o = mining::StartOptions {
                 cpu,
@@ -872,14 +940,20 @@ pub fn mine(ui: &Ui, home: &Home, c: MineCmd) -> Result<Done, Error> {
                 // Testnet) rather than being told to run the command again (PLAN P57).
                 sync_wait: ui.interactive.then_some(PERSON_SYNC_WAIT),
             };
-            let (r, mut warnings) = mining::start(home, &mut config, o)?;
+            let (r, mut warnings) =
+                mining::start(home, &mut config, o, &mut |m: &str| ui.progress(m))?;
             let mut text = describe(&r);
-            if backup_confirmed(home, config.network) == Some(false) {
-                text.push_str(&format!(
-                    "\nReminder: back up your recovery phrase: {}",
-                    names::cmd("wallet backup --show")
-                ));
-                warnings.push(backup_reminder());
+            if let Some(reminder) = backup_reminder(home, network) {
+                // CLI UX1-5: an exported phrase only needs its offline backup confirmed.
+                if phrase_exported(home, network) {
+                    text.push_str(&format!("\nReminder: {reminder}"));
+                } else {
+                    text.push_str(&format!(
+                        "\nReminder: back up your recovery phrase: {}",
+                        names::cmd("wallet backup --show")
+                    ));
+                }
+                warnings.push(reminder);
             }
             Ok(Done::new(mining_doc(home, &config, &r), text).warn(warnings))
         }
@@ -899,17 +973,17 @@ pub fn mine(ui: &Ui, home: &Home, c: MineCmd) -> Result<Done, Error> {
             timeout,
         } => {
             let t0 = std::time::Instant::now();
+            // CLI UX1-3: a line about every 10 s, not at every look.
+            let mut every = mining::Every::new(mining::PROGRESS_EVERY);
             let (before, r, found) = mining::wait_block(
                 home,
                 &config,
                 std::time::Duration::from_secs(timeout),
                 WAIT_EVERY,
                 |r| {
-                    ui.progress(&format!(
-                        "waiting for a block: height {}, {} mined since the miner started",
-                        r.blocks.map(|b| b.to_string()).unwrap_or("?".into()),
-                        r.blocks_mined_since_start
-                    ))
+                    if every.due() {
+                        ui.progress(&r.wait_line(t0.elapsed().as_secs(), network))
+                    }
                 },
             )?;
             let mut text = describe(&r);
@@ -970,8 +1044,17 @@ pub fn status(
         None => None,
         Some(timeout) => {
             let t0 = std::time::Instant::now();
-            let (_, synced) = doctor::wait_synced(home, &config, timeout, WAIT_EVERY, |s| {
-                ui.progress(&s.describe())
+            // CLI UX1-3: a line about every 10 s (it looks every 5 s), with the peers.
+            let mut every = mining::Every::new(mining::PROGRESS_EVERY);
+            let (_, synced) = doctor::wait_synced(home, &config, timeout, WAIT_EVERY, |ns, s| {
+                if every.due() {
+                    ui.progress(&doctor::wait_line(
+                        t0.elapsed().as_secs(),
+                        config.network,
+                        ns,
+                        s,
+                    ))
+                }
             })?;
             Some((synced, t0.elapsed().as_secs(), timeout.as_secs()))
         }
@@ -988,9 +1071,14 @@ pub fn status(
     };
     let wallet = match (&s.wallet.balance, s.wallet.exists, s.wallet.running) {
         (Some(b), _, _) => format!(
-            "running, {} spendable, {} pending",
+            "running, {} spendable, {} pending{}",
             coins(b.spendable_zat),
-            coins(b.pending_zat)
+            coins(b.pending_zat),
+            if b.recovering {
+                " (recovering the restored wallet's history: incomplete)"
+            } else {
+                ""
+            }
         ),
         (None, true, true) => "running".into(),
         (None, true, false) => "stopped".into(),
@@ -1004,24 +1092,26 @@ pub fn status(
         Some(m) if m.enabled => "on (node stopped)".into(),
         _ => "off".into(),
     };
+    let reminder = backup_reminder(home, config.network);
     let text = format!(
-        "{}  ({})\nInstalled: {}\nNode:      {node}\nWallet:    {wallet}{}\nMining:    {mining}\nSync:      {}",
+        "{}  ({})\nInstalled:{}\nNode:      {node}\nWallet:    {wallet}{}\nMining:    {mining}\nSync:      {}",
         config.network.display_name(),
         s.home,
         s.installed.clone().unwrap_or("nothing".into()),
-        if s.wallet.exists && !s.wallet.backup_confirmed {
-            format!(
+        match (s.wallet.exists && !s.wallet.backup_confirmed, &reminder) {
+            // CLI UX1-5: exported with `--to-file`, only the offline backup isn't confirmed.
+            (true, Some(r)) if phrase_exported(home, config.network) => format!("\nBackup:    {r}"),
+            (true, _) => format!(
                 " (recovery phrase not backed up yet: {})",
                 names::cmd("wallet backup --show")
-            )
-        } else {
-            String::new()
+            ),
+            (false, _) => String::new(),
         },
         s.sync.describe(),
     );
     let mut warnings = vec![];
     if s.wallet.exists && !s.wallet.backup_confirmed {
-        warnings.push(backup_reminder());
+        warnings.extend(reminder);
     }
     if !s.sync.synced && s.node.process.running && waited.is_none() {
         warnings.push(format!(
@@ -1080,6 +1170,8 @@ pub fn doctor(home: &Home) -> Result<Done, Error> {
         if let Some(f) = &c.fix
             && c.status != CheckStatus::Ok
         {
+            // A multi-line fix (a config.toml snippet, CLI UX1-4) stays copyable, indented.
+            let f = f.replace('\n', &format!("\n       {:<14}      ", ""));
             text.push_str(&format!("       {:<14} fix: {f}\n", ""));
         }
     }

@@ -64,9 +64,30 @@ impl Upkeep {
 }
 
 /// The most transactions the wallet hands to the node again per new chain tip. Bounds the
-/// work (one `sendrawtransaction` each) done between blocks; the oldest go first and the rest
-/// wait for the next tip. Far above what a wallet normally has in flight.
+/// work (one `sendrawtransaction` each) done between blocks. The cap applies to the
+/// transactions missing from the node's mempool only; when more are missing, a different
+/// window of them goes at each tip ([`rotating_window`]). Far above what a wallet normally has
+/// in flight.
 pub(super) const MAX_REBROADCAST_PER_TIP: usize = 20;
+
+/// Up to `cap` of `items`: all of them if there are at most `cap`, otherwise `cap` consecutive
+/// ones (wrapping around) starting `round * cap` places in.
+///
+/// TCASH audit S2: with `round` the chain tip height, consecutive tips take consecutive windows,
+/// so every item is taken within a few tips while the list stays the same, instead of the first
+/// `cap` at every tip. Successive starts are the multiples of `gcd(cap, len)`, which a window of
+/// `cap` items always bridges, so no item is skipped for good whatever the length.
+pub(super) fn rotating_window<T>(mut items: Vec<T>, cap: usize, round: u32) -> Vec<T> {
+    let len = items.len();
+    if len <= cap {
+        return items;
+    }
+    // `len` and `cap` fit in a u64, and `len > 0` here.
+    let start = (u64::from(round) * cap as u64 % len as u64) as usize;
+    items.rotate_left(start);
+    items.truncate(cap);
+    items
+}
 
 /// What one rebroadcast round did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,9 +101,12 @@ pub(super) struct RebroadcastSummary {
 }
 
 /// Hands each of `transactions` (txid and stored bytes) that is not already in the node's
-/// mempool to the node again. Never fails: problems are logged, and the next tip retries.
+/// mempool to the node again, at most [`MAX_REBROADCAST_PER_TIP`] of them: those in the mempool
+/// are set aside first, and of the rest a window that moves on at each `mempool_height` is sent
+/// ([`rotating_window`]; TCASH audit S2: transactions the node keeps refusing cannot starve the
+/// others). Never fails: problems are logged, and the next tip retries.
 ///
-/// If the node's mempool cannot be read, every transaction is sent: a node answers a
+/// If the node's mempool cannot be read, every transaction is a candidate: a node answers a
 /// transaction it already has with an error, which is logged and harmless.
 pub(super) async fn rebroadcast<C: Chain>(
     chain: &C,
@@ -102,12 +126,23 @@ pub(super) async fn rebroadcast<C: Chain>(
         }
     };
     let branch_id = BranchId::for_height(params, mempool_height);
-    for (txid, raw) in transactions {
-        if mempool.contains(&txid) {
-            debug!("Unmined transaction {txid} is in the node's mempool");
-            summary.in_mempool.push(txid);
-            continue;
-        }
+    let (in_mempool, missing): (Vec<_>, Vec<_>) = transactions
+        .into_iter()
+        .partition(|(txid, _)| mempool.contains(txid));
+    for (txid, _) in in_mempool {
+        debug!("Unmined transaction {txid} is in the node's mempool");
+        summary.in_mempool.push(txid);
+    }
+    let missing_count = missing.len();
+    let missing = rotating_window(missing, MAX_REBROADCAST_PER_TIP, u32::from(mempool_height));
+    if missing.len() < missing_count {
+        info!(
+            "{missing_count} unmined transactions are missing from the node's mempool; handing \
+             {} of them to the node at this block, the others at the next",
+            missing.len()
+        );
+    }
+    for (txid, raw) in missing {
         let tx = match Transaction::read(&raw[..], branch_id) {
             Ok(tx) => tx,
             Err(e) => {
@@ -131,8 +166,9 @@ pub(super) async fn rebroadcast<C: Chain>(
 }
 
 /// Rebroadcasts up to [`MAX_REBROADCAST_PER_TIP`] of the wallet's own unmined, unexpired
-/// transactions (see [`rebroadcast`]). Database errors are logged, never returned: this must
-/// not stop the sync engine.
+/// transactions that are missing from the node's mempool (see [`rebroadcast`]). All of them are
+/// read, so that those already in the mempool do not count against the cap (TCASH audit S2).
+/// Database errors are logged, never returned: this must not stop the sync engine.
 pub(super) async fn rebroadcast_unmined<C: Chain>(
     chain: &C,
     params: &Network,
@@ -140,7 +176,7 @@ pub(super) async fn rebroadcast_unmined<C: Chain>(
 ) -> RebroadcastSummary {
     let read = db_data.with(|db| {
         let tip = db.chain_height()?;
-        let txs = db.unmined_own_transactions(MAX_REBROADCAST_PER_TIP)?;
+        let txs = db.unmined_own_transactions(usize::MAX)?;
         Ok::<_, SqliteClientError>((tip, txs))
     });
     match read {
@@ -160,7 +196,9 @@ pub(super) async fn rebroadcast_unmined<C: Chain>(
 }
 
 /// The most of the wallet's unmined transactions checked for unmineable inputs per new chain
-/// tip. Each check costs a few node queries; the rest wait for the next tip.
+/// tip. Each check costs a few node queries. Those in the node's mempool (alive) are set aside
+/// first; when more remain, a different window of them is checked at each tip
+/// ([`rotating_window`]; TCASH audit S2).
 pub(super) const MAX_DEAD_CHECKS_PER_TIP: usize = 20;
 
 /// How many blocks the chain must be past the last height at which an input's source could
@@ -298,6 +336,20 @@ pub(super) async fn find_dead_transactions<C: Chain>(
             return vec![];
         }
     };
+    // A transaction in the mempool is alive: only the others are checked, at most
+    // `MAX_DEAD_CHECKS_PER_TIP`, a window that moves on at each tip (TCASH audit S2).
+    let candidates = rotating_window(
+        candidates
+            .iter()
+            .filter(|(txid, _)| !mempool.contains(txid))
+            .cloned()
+            .collect(),
+        MAX_DEAD_CHECKS_PER_TIP,
+        u32::from(synced_tip.height()),
+    );
+    if candidates.is_empty() {
+        return vec![];
+    }
     let tip_is_synced = |view_tip: Result<ChainBlock, ChainError>| match view_tip {
         Ok(tip) if tip == synced_tip => true,
         Ok(tip) => {
@@ -346,7 +398,7 @@ pub(super) async fn find_dead_transactions<C: Chain>(
     if !tip_is_synced(after) {
         return vec![];
     }
-    dead_transactions(candidates, synced_tip.height(), &status, &mempool)
+    dead_transactions(&candidates, synced_tip.height(), &status, &mempool)
 }
 
 /// Marks as failed each of the wallet's own unmined transactions that can never be mined
@@ -369,7 +421,6 @@ pub(super) async fn fail_dead_transactions<C: Chain>(
     };
     let candidates = candidates
         .into_iter()
-        .take(MAX_DEAD_CHECKS_PER_TIP)
         .map(|c| {
             let sources: Vec<Source> = c
                 .sources()
@@ -423,8 +474,9 @@ mod tests {
     };
 
     use super::{
-        DEAD_SOURCE_MARGIN, DeadTransaction, NeverMined, RebroadcastSummary, Source, Upkeep,
-        dead_transactions, find_dead_transactions, rebroadcast,
+        DEAD_SOURCE_MARGIN, DeadTransaction, MAX_DEAD_CHECKS_PER_TIP, MAX_REBROADCAST_PER_TIP,
+        NeverMined, RebroadcastSummary, Source, Upkeep, dead_transactions, find_dead_transactions,
+        rebroadcast, rotating_window,
     };
     use crate::components::chain::ChainBlock;
     use crate::components::chain::{MockChain, MockNode};
@@ -520,8 +572,141 @@ mod tests {
         assert!(summary.sent.is_empty() && summary.in_mempool.is_empty());
     }
 
+    /// TCASH audit S2: a list longer than the cap is taken a window at a time, moving on each
+    /// round, so that every item is taken within a few rounds whatever the length.
+    #[test]
+    fn rotating_windows_take_every_item_in_turn() {
+        // At most the cap: all of them, in order, at every round.
+        for round in [0, 1, 7, u32::MAX] {
+            assert_eq!(rotating_window(vec![1, 2, 3], 3, round), vec![1, 2, 3]);
+            assert!(rotating_window(Vec::<u8>::new(), 3, round).is_empty());
+        }
+        // 25 items, 20 at a time: two consecutive rounds take them all.
+        let items = (0..25).collect::<Vec<u32>>();
+        assert_eq!(
+            rotating_window(items.clone(), 20, 0),
+            (0..20).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            rotating_window(items.clone(), 20, 1),
+            (20..25).chain(0..15).collect::<Vec<_>>()
+        );
+        // Any length and cap, from any round: every item within `len` consecutive rounds (in
+        // fact within `len / gcd(cap, len)`), each round taking `cap` distinct items.
+        for cap in 1..8usize {
+            for len in cap + 1..30usize {
+                for first in [0, 13, u32::MAX - 40] {
+                    let mut seen = vec![false; len];
+                    for round in first..first + len as u32 {
+                        let window = rotating_window((0..len).collect(), cap, round);
+                        assert_eq!(window.len(), cap);
+                        let distinct = window.iter().collect::<HashSet<_>>();
+                        assert_eq!(distinct.len(), cap);
+                        for i in window {
+                            seen[i] = true;
+                        }
+                    }
+                    assert!(
+                        seen.iter().all(|s| *s),
+                        "cap {cap}, len {len}, from {first}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// TCASH audit S2: transactions already in the node's mempool do not count against the
+    /// rebroadcast cap, and when more than the cap are missing from it, the next tip sends the
+    /// ones this tip did not, so the oldest cannot starve the newer ones.
+    #[tokio::test]
+    async fn rebroadcast_caps_only_what_the_mempool_lacks_and_rotates() {
+        let params = params();
+        // The 30 oldest are in the node's mempool; 5 newer ones are not.
+        let txs = (1..=35).map(tx).collect::<Vec<_>>();
+        let pooled = txs[..30].iter().map(|(t, _)| *t).collect::<HashSet<_>>();
+        let lost = txs[30..].iter().map(|(t, _)| *t).collect::<Vec<_>>();
+        let node = Arc::new(MockNode {
+            mempool: pooled.clone(),
+            ..MockNode::default()
+        });
+        let chain = MockChain::reporting_on(params, vec![], HEIGHT).with_node(node.clone());
+        let summary = rebroadcast(
+            &chain,
+            &params,
+            BlockHeight::from_u32(HEIGHT + 1),
+            txs.clone(),
+        )
+        .await;
+        assert_eq!(summary.sent, lost);
+        assert_eq!(summary.in_mempool.len(), 30);
+        assert_eq!(*node.broadcasts.lock().unwrap(), lost);
+
+        // 25 missing from the mempool, which refuses them all (e.g. a conflict that is not
+        // provably dead): 20 at one tip, and the next tip reaches the other 5.
+        let missing = txs[..25].to_vec();
+        let ids = missing.iter().map(|(t, _)| *t).collect::<Vec<_>>();
+        let node = Arc::new(MockNode {
+            mempool: HashSet::new(),
+            rejected: ids.iter().copied().collect(),
+            ..MockNode::default()
+        });
+        let chain = MockChain::reporting_on(params, vec![], HEIGHT).with_node(node.clone());
+        let mut reached = HashSet::new();
+        for mempool_height in [HEIGHT + 1, HEIGHT + 2] {
+            let summary = rebroadcast(
+                &chain,
+                &params,
+                BlockHeight::from_u32(mempool_height),
+                missing.clone(),
+            )
+            .await;
+            assert_eq!(summary.failed.len(), MAX_REBROADCAST_PER_TIP);
+            reached.extend(summary.failed);
+        }
+        assert_eq!(reached, ids.into_iter().collect::<HashSet<_>>());
+        assert_eq!(
+            node.broadcasts.lock().unwrap().len(),
+            2 * MAX_REBROADCAST_PER_TIP
+        );
+    }
+
     fn id(n: u8) -> TxId {
         TxId::from_bytes([n; 32])
+    }
+
+    /// TCASH audit S2: the dead-transaction check sets aside the transactions in the node's
+    /// mempool before applying its cap, and checks a different window at each tip.
+    #[tokio::test]
+    async fn the_dead_check_skips_the_mempool_and_rotates() {
+        let params = params();
+        // 30 older transactions in the mempool, then 25 that are dead (orphaned coinbase).
+        let alive = (1..=30)
+            .map(|n| (id(n), vec![coinbase(100 + n)]))
+            .collect::<Vec<_>>();
+        let dead = (31..=55)
+            .map(|n| (id(n), vec![coinbase(100 + n)]))
+            .collect::<Vec<_>>();
+        let candidates = alive.iter().chain(&dead).cloned().collect::<Vec<_>>();
+        let mempool = alive.iter().map(|(t, _)| *t).collect::<HashSet<_>>();
+        let chain_at = |tip: u32| {
+            let node = Arc::new(MockNode {
+                mempool: mempool.clone(),
+                ..MockNode::default()
+            });
+            MockChain::reporting_on(params, vec![], tip).with_node(node)
+        };
+
+        let mut found = HashSet::new();
+        for tip in [TIP, TIP + 1] {
+            let synced = ChainBlock::new(BlockHeight::from_u32(tip), BlockHash([0; 32]));
+            let round = find_dead_transactions(&chain_at(tip), synced, &candidates).await;
+            assert_eq!(round.len(), MAX_DEAD_CHECKS_PER_TIP, "at {tip}");
+            for d in round {
+                assert!(!mempool.contains(&d.txid));
+                found.insert(d.txid);
+            }
+        }
+        assert_eq!(found, dead.iter().map(|(t, _)| *t).collect::<HashSet<_>>());
     }
 
     /// A source that left the best chain: an ordinary transaction expiring at `expiry`.

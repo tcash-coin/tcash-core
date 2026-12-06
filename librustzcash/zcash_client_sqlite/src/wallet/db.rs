@@ -897,6 +897,15 @@ CREATE TABLE "tcash_pq3_unified_addresses" (
     encoding TEXT NOT NULL UNIQUE,
     shareable INTEGER NOT NULL DEFAULT 0
 )"#;
+/// TCASH (WR5): the receivers a caller asked for at an address (stored at a diversifier index).
+/// An address with no row here was recorded by the wallet itself (while scanning, say) or never
+/// exposed.
+pub(super) const TABLE_TCASH_REQUESTED_ADDRESSES: &str = r#"
+CREATE TABLE "tcash_requested_addresses" (
+    address_id INTEGER NOT NULL PRIMARY KEY
+        REFERENCES addresses(id) ON DELETE CASCADE,
+    receiver_flags INTEGER NOT NULL
+)"#;
 pub(super) const INDEX_TCASH_PQ3_UNIFIED_ADDRESSES_ADDRESS: &str = r#"
 CREATE INDEX idx_tcash_pq3_unified_addresses_address
     ON tcash_pq3_unified_addresses (address)"#;

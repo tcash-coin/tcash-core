@@ -32,8 +32,9 @@ TCASH is a privacy chain forked from Zcash. Testnet coins have no value. The tic
 - Commands are idempotent: when unsure, run `tcash status --json` or `tcash doctor --json`, then
   repeat the step. The exceptions: `init` never overwrites and fails with exit 4 the second time;
   **`wallet send` and `wallet shield` are not idempotent** (each success is a new transaction).
-  If one fails with exit 6 or 10, the payment may have left: **don't retry it**. Run the command in
-  the error's hint (`tcash wallet operations --json`, with `--id <OPID>` when it names one) and
+  If one fails with exit 1, 6 or 10, or with exit 14 and "kept by the wallet" in the message, the
+  payment may have left or may still leave: **don't retry it**. Run the command in the error's
+  hint (`tcash wallet operations --json`, with `--id <OPID>` when it names one) and
   `tcash wallet balance --json`; repeat only when neither shows the payment (and tell the person).
 
 ## Quick start
@@ -61,9 +62,10 @@ P58): until it is confirmed, `status`, `mine start` and `doctor` remind you (a w
   (and `SHA256SUMS.minisig` with the release key if `minisign` is installed), then runs the
   archive's `tcash install`, which verifies the signature with the key built into `tcash`.
   Failure: a non-zero exit and one `error:` line saying why; nothing is half-installed.
-- `mine start` right after `init` waits (up to 120 s with `--json`) for the new wallet's first
-  sync. If it exits 10 (`timeout`), run `tcash status --wait synced --timeout 900 --json`, then
-  `tcash mine start --json` again.
+- `mine start` right after `init` waits for the node's first peer (up to 90 s, else exit 18
+  `no_peers`), then (up to 120 s with `--json`) for the node to sync with the network and the new
+  wallet's first scan. If it exits 10 (`timeout`), run `tcash status --wait synced --timeout 900
+  --json`, then `tcash mine start --json` again.
 - Then step 7 ("Check") below: wait for the first block and read the balance.
 
 ## Steps
@@ -191,7 +193,12 @@ B0D885FECE8F4021, is built in); `install` then creates it. Commands in `next_ste
 are given without `--json`: add it.
 
 To restore an existing wallet instead, the person's phrase goes in a file (never an argument):
-`tcash init --restore --phrase-file phrase.txt --json`, after step 3 (`tcash install`).
+`tcash init --restore --phrase-file phrase.txt --json`, after step 3 (`tcash install`). The
+restored wallet then scans the chain from its start for the phrase's earlier payments (from the
+first `wallet balance`, `wallet address` or `mine start`): `wallet balance` shows `recovering:
+true` and `synced: false` until it is done, and `status` shows `sync.wallet_recovering: true`.
+Wait with `tcash status --wait synced --timeout 3600 --json` (repeat it on exit 10), then read
+`wallet balance`; don't report a balance to the person while `recovering` is `true`.
 
 ### 3. Install the binaries (if the installer didn't)
 
@@ -233,7 +240,9 @@ tcash wallet backup --show
 and write the 24 words on paper. If they can't use a terminal, `tcash wallet backup --to-file PATH`
 writes them into a new private file; they copy it onto paper and delete the file. `tcash wallet
 backup --json` lists such files still there (`data.phrase_files_left`, with the `rm` command in
-a warning), and `tcash doctor --json` warns about them. Then, once they
+a warning), and `tcash doctor --json` warns about them. Until the backup is confirmed, `tcash
+status --json` lists them in `data.wallet.backup_exported_to` and its warning says the phrase was
+exported and its offline backup is not confirmed yet. Then, once they
 tell you it is written down:
 
 ```sh
@@ -302,7 +311,15 @@ unchanged `mine start` keeps the running node (`node.changed: false`).
 This is solo mining with the node's built-in CPU miner (`--cpu N` threads, default 1), paying the wallet's private
 Ironwood address. `--to-pq3` mines to the wallet's post-quantum `tcpqtest1…` address instead
 (public amounts; such coins must be shielded before use: `tcash wallet shield --json`), and
-`--to ADDRESS` mines elsewhere. The node mines only once it is synced.
+`--to ADDRESS` mines elsewhere. The node mines only once it is synced, and **only with peers**:
+`mine start` waits up to 90 s for the node's first peer and otherwise fails with exit 18
+`no_peers` (a node without peers would mine a chain of its own, with coins that don't exist).
+It checks this first, before anything else it waits for. Then it waits for the node to sync with
+the network (and a new wallet's first scan), together at most 120 s with `--json` (30 minutes on
+a person's terminal, which sees a progress line every 10 s); exit 10 `timeout` otherwise, with
+mining left as it was and the node syncing on: `error.hint` says to wait with `tcash status
+--wait synced --timeout 1800 --json` and repeat `mine start`, or, if the node's height doesn't
+grow, to read `tcash doctor --json` (`peers`, `sync`) and check outgoing port 18533.
 
 **What to expect.** Each block this node mines pays it the block reward: **2.08333333 TCSH**
 (208,333,333 zat) at launch, all of it to the miner (no premine, no developer fund; PLAN D2, D5,
@@ -374,14 +391,23 @@ tcash node stop --json     # node and wallet, gracefully
 tcash node start --json    # mining resumes if it was on
 ```
 
+**A node that mined or synced a chain of its own** (it ran without peers on an old release, or the
+balance isn't on the explorer): ask the person, then `tcash node reset --yes --json` deletes the
+node's stored chain (only that; exit 8 without `--yes`), and `tcash node start --json` syncs the
+network's chain. Its warning says how to rebuild a wallet that scanned the old chain (from the
+recovery phrase, which the person must have).
+
 After `node start` the wallet scans the newest blocks again (up to the last 1,000: zebrad keeps
 them in memory, and the wallet starts from what is on disk), which took about four minutes on the
 Testnet: `tcash status --wait synced --timeout 600 --json` before reading balances.
 
 `tcash mine status --json` also gives, for solo mining, `mining_since`, `last_block_mined_at`
 and `last_block_mined_height` (Unix times), `cpu_threads` and `network_solps` (the whole
-network's rate). zebrad doesn't report this machine's own rate: if no block comes for a long
-time, report those fields, `blocks` and `tcash doctor --json`.
+network's rate). zebrad doesn't report this machine's own rate; what shows it is hashing is
+`template_height` and `template_since` (the block template its solver threads work on, and since
+when) with `waiting_for_template: false`. `true` there means zebrad can't get a template (the node
+is syncing or has no `peers`) and doesn't hash. If no block comes for a long time, report those
+fields, `blocks` and `tcash doctor --json`.
 
 Read balances only when `data.synced` is `true`. While the wallet is still scanning, `synced` is
 `false`, `wallet_height` is behind `node_height`, a warning says so, and the amounts are only
@@ -391,6 +417,7 @@ what it has scanned: mined blocks show up once it catches up (`tcash status --wa
 
 | Exit | `error.code` | Do this |
 |---|---|---|
+| 2 | `usage` | Fix the command. A local port taken by another program (`node start`; `doctor`'s `ports` check): `error.hint` (or the check's `fix`) has `config.toml` lines with free ports; ask the person before editing their `~/.tcash/config.toml`, then put them into its existing `[node]`/`[wallet]` tables |
 | 3 | `not_initialized` | `tcash init`, then the install step (step 3); `error.hint` has the command |
 | 4 | `already_exists` | Nothing: the existing setup was kept. `tcash status --json` |
 | 5 | `verification_failed` | Don't use the files. Retry the download; report it if it repeats |
@@ -403,6 +430,7 @@ what it has scanned: mined blocks show up once it catches up (`tcash status --wa
 | 15 | `busy` | Another `tcash` command is running: wait, then repeat |
 | 16 | `rollback_refused` | Nothing to run. The release offered is older than the installed one: keep it, tell the person. **Never add `--allow-downgrade` yourself** |
 | 17 | `archive_mismatch` | Nothing to run. The installed version was offered with other bytes (possible tampering): keep it, tell the person, report the release URL. **Never add `--allow-downgrade` yourself** |
+| 18 | `no_peers` | `mine start` found no peers in 90 s and changed nothing (mining alone would mine a chain of its own). Run `tcash doctor --json` and tell the person to allow outgoing port 18533; then repeat `mine start`. Don't work around it |
 
 All codes: [`SCHEMA.md`](SCHEMA.md#exit-codes).
 
@@ -430,7 +458,10 @@ with `--yes`), `wallet backup --confirm --backup-confirmed` (twice), `wallet bac
 optionally pool mining (`mine start --pool` with `tcash-testminer` standing in for
 `tcash-nheqminer`, against a TCASH pool: accepted shares counted by `mine status` and
 `doctor`), `mine stop` (the node restarted without its miner, the wallet kept), `node stop`
-(twice), and a second `init` that must refuse and change nothing.
+(twice), a second `init` that must refuse and change nothing, and a restore (audit T1): the phrase
+in a fresh `TCASH_HOME` over a copy of the chain, `recovering` until the scan is over, interrupted
+twice without making a second account, then the same balance as the original wallet, `pq3` included
+(added after the runs below; not yet run).
 It passes on macOS (Apple Silicon) with `tools/build-local.sh` builds, including the pool part
 (2026-12-04, CLI4), and again with the CLI5 changes (2026-12-04, without the pool part).
 

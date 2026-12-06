@@ -98,7 +98,8 @@ pub const UPDATE_CHECK_FILE: &str = "update-check.json";
 ///
 /// **The TCASH Testnet release key** (PLAN P48), key ID `B0D885FECE8F4021`. It signs Testnet
 /// releases only; a separate Mainnet key (PLAN P32) is created before Mainnet and added here then.
-/// `config.toml`'s `release.trusted_public_keys` can add keys (for testing).
+/// `config.toml`'s `release.trusted_public_keys` adds keys only in a `tcash` built with the
+/// tests-only `test-release-keys` feature (audit T6); a release build ignores it.
 pub const RELEASE_PUBLIC_KEYS: &[&str] = &[TESTNET_RELEASE_PUBLIC_KEY];
 
 /// The TCASH Testnet release public key (minisign, key ID `B0D885FECE8F4021`; not for Mainnet).

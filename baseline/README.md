@@ -36,6 +36,13 @@ On Linux, the macOS-only baseline entries pass, except those that also start `ze
 baseline child-process reason ("failure reading test process logs" / "Operation not permitted") and is
 expected to pass on Linux. Any failure outside these categories is a regression.
 
+**Added 2026-12-06 (Linux release-style run at e0de257db):** four more `zebrad::zebrad-tests` tests that start
+`zebrad` on Zcash Mainnet (refused without `zcash-networks`): `integration::sync::sync_one_checkpoint_mainnet`,
+`integration::sync::restart_stop_at_height`, `integration::network::live_mainnet_peer_handshake`, and
+`integration::network::disconnects_from_misbehaving_peers` (its helper nodes fail to start the same way). All four
+pass with `zcash-networks`; they also failed in the v0.1.0 release suites, where they were missed because nextest
+retries print `TRY n FAIL`. The file now lists 72 names. Compare distinct names failing every attempt.
+
 ## Upstream Zebra v7.2.0, unmodified, on the macOS (Apple M5) dev machine — 2026-12-02
 
 2171 tests run: 2134 passed, 37 failed, 44 skipped.

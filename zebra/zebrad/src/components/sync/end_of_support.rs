@@ -93,6 +93,9 @@ struct SupportWindow {
 
     /// Where to get the latest release, for the halt and warning messages.
     releases_url: &'static str,
+
+    /// Where to report bugs, for the message while the release is supported.
+    issues_url: &'static str,
 }
 
 /// Zebra's support window, in Zcash heights.
@@ -102,6 +105,7 @@ const ZCASH_SUPPORT_WINDOW: SupportWindow = SupportWindow {
     warn_after: EOS_WARN_AFTER,
     release_name: "Zebra",
     releases_url: ZEBRA_RELEASES_URL,
+    issues_url: "https://github.com/ZcashFoundation/zebra/issues",
 };
 
 /// The TCASH support window, in TCASH Mainnet heights.
@@ -111,6 +115,7 @@ const TCASH_SUPPORT_WINDOW: SupportWindow = SupportWindow {
     warn_after: TCASH_EOS_WARN_AFTER,
     release_name: "TCASH zebrad",
     releases_url: TCASH_RELEASES_URL,
+    issues_url: crate::application::TCASH_ISSUES_URL,
 };
 
 /// Returns the support window used for `network`'s heights.
@@ -198,6 +203,7 @@ pub fn check(tip_height: Height, network: &Network) {
         warn_after,
         release_name,
         releases_url,
+        issues_url,
     } = support_window(network);
 
     let panic_height = estimated_height_after_release(network, panic_after);
@@ -219,7 +225,10 @@ pub fn check(tip_height: Height, network: &Network) {
             release_version()
         );
     } else {
-        info!("Zebra release is supported until block {}, please report bugs at https://github.com/ZcashFoundation/zebra/issues", panic_height.0);
+        info!(
+            "Zebra release is supported until block {}, please report bugs at {issues_url}",
+            panic_height.0
+        );
     }
 }
 
@@ -231,6 +240,29 @@ mod tcash_tests {
 
     /// The number of seconds in a day.
     const DAY: u32 = 24 * 60 * 60;
+
+    /// Audit S19: TCASH networks send bug reports to TCASH's tracker; Zcash networks keep
+    /// Zebra's.
+    #[test]
+    fn bug_reports_go_to_the_networks_own_tracker() {
+        let tcash = "https://github.com/tcash-coin/tcash-core/issues";
+        let zebra = "https://github.com/ZcashFoundation/zebra/issues";
+        for network in [
+            Network::new_tcash_mainnet(),
+            Network::new_tcash_testnet(),
+            Network::new_tcash_regtest(),
+        ] {
+            assert_eq!(support_window(&network).issues_url, tcash, "{network}");
+        }
+        for network in [Network::Mainnet, Network::new_default_testnet()] {
+            assert_eq!(support_window(&network).issues_url, zebra, "{network}");
+        }
+        assert_eq!(crate::application::TCASH_ISSUES_URL, tcash);
+        assert_eq!(
+            crate::application::TCASH_NEW_ISSUE_URL,
+            format!("{tcash}/new")
+        );
+    }
 
     /// The end-of-support halt is enforced on Zcash Mainnet and TCASH Mainnet only.
     #[test]

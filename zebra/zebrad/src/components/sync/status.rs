@@ -53,16 +53,24 @@ impl fmt::Debug for LivePeerCount {
 /// Returns true if a node on `network` may treat itself as being at the chain tip while it has
 /// no peers, so its internal miner can extend the chain alone (TCASH, PLAN Z10).
 ///
-/// This is only allowed on TCASH Testnet, and only when the internal miner is enabled. It is never
-/// allowed on Zcash networks or TCASH Mainnet. (Zcash and TCASH Regtest are always treated as
-/// being at the tip.)
-pub fn tcash_testnet_solo_mining_allowed(network: &Network, internal_miner_enabled: bool) -> bool {
+/// This is only allowed on TCASH Testnet, only when the internal miner is enabled, and only when
+/// the operator opted in with `mining.tcash_testnet_solo_bootstrap` (PLAN P61 (2)): the project's
+/// bootstrap miners set it to start a fresh network. Any other node waits for peers, so a node
+/// that can't reach the network doesn't mine a private chain from genesis.
+///
+/// It is never allowed on Zcash networks or TCASH Mainnet. (Zcash and TCASH Regtest are always
+/// treated as being at the tip.)
+pub fn tcash_testnet_solo_mining_allowed(
+    network: &Network,
+    internal_miner_enabled: bool,
+    solo_bootstrap: bool,
+) -> bool {
     let is_tcash_testnet = match network {
         Network::Mainnet | Network::Testnet(_) => false,
         Network::Tcash(params) => params.kind() == TcashKind::Testnet,
     };
 
-    is_tcash_testnet && internal_miner_enabled
+    is_tcash_testnet && internal_miner_enabled && solo_bootstrap
 }
 
 impl SyncStatus {
@@ -119,24 +127,25 @@ impl SyncStatus {
         }
     }
 
-    /// TCASH Testnet solo mining (PLAN Z10): while `live_peers` counts zero recently live peers,
-    /// [`ChainSyncStatus::is_close_to_tip`] returns `true`, so the mempool activates and
-    /// `getblocktemplate` (and the internal miner) can extend the local chain tip.
+    /// TCASH Testnet solo mining (PLAN Z10, opt-in since P61 (2)): while `live_peers` counts zero
+    /// recently live peers, [`ChainSyncStatus::is_close_to_tip`] returns `true`, so the mempool
+    /// activates and `getblocktemplate` (and the internal miner) can extend the local chain tip.
     ///
     /// With no peers the syncer can't obtain any tips, so it never records a sync length, and a
     /// lone node would otherwise never be "close to the tip". Once the node has a peer, the
     /// usual sync length rule applies again.
     ///
     /// Returns `self` unchanged unless [`tcash_testnet_solo_mining_allowed`] is true for
-    /// `network` and `internal_miner_enabled`. In particular, Zcash networks and TCASH Mainnet
-    /// are never affected.
+    /// `network`, `internal_miner_enabled` and `solo_bootstrap`. In particular, Zcash networks,
+    /// TCASH Mainnet, and TCASH Testnet nodes that didn't opt in are never affected.
     pub fn with_tcash_testnet_solo_mining(
         self,
         network: &Network,
         internal_miner_enabled: bool,
+        solo_bootstrap: bool,
         live_peers: LivePeerCount,
     ) -> Self {
-        if !tcash_testnet_solo_mining_allowed(network, internal_miner_enabled) {
+        if !tcash_testnet_solo_mining_allowed(network, internal_miner_enabled, solo_bootstrap) {
             return self;
         }
 

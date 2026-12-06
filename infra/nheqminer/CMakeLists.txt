@@ -260,4 +260,10 @@ if (BUILD_TESTING)
     target_link_libraries(stratum_non_clean_jobs ${CMAKE_THREAD_LIBS_INIT} ${LIBS})
     add_test(NAME stratum_non_clean_jobs COMMAND stratum_non_clean_jobs)
     set_tests_properties(stratum_non_clean_jobs PROPERTIES TIMEOUT 20)
+    # TCASH (CHANGES POOL-12): reconnects with backoff after a drop or a refused worker.
+    add_executable(stratum_reconnect
+        tests/stratum_reconnect.cpp ${STRATUM_TEST_SOURCES})
+    target_link_libraries(stratum_reconnect ${CMAKE_THREAD_LIBS_INIT} ${LIBS})
+    add_test(NAME stratum_reconnect COMMAND stratum_reconnect)
+    set_tests_properties(stratum_reconnect PROPERTIES TIMEOUT 30)
 endif()

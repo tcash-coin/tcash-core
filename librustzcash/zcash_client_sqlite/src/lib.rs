@@ -167,6 +167,7 @@ use {
 pub mod chain;
 pub mod error;
 pub mod pool_migration;
+pub mod tcash_addresses;
 pub mod tcash_pq3;
 pub mod unmined;
 pub mod util;
@@ -2406,14 +2407,34 @@ impl<P: consensus::Parameters, CL: Clock, R: Rng> WalletWrite
             match uivk.address(diversifier_index, request) {
                 Ok(address) => {
                     let chain_tip_height = wallet::chain_tip_height(self.conn.borrow())?;
-                    upsert_address(
+                    let exposed_at = chain_tip_height.unwrap_or(account.birthday());
+                    // TCASH (WR5): an index only the wallet recorded (while scanning) may be
+                    // asked for with other receivers; see `upsert_requested_address`.
+                    let address_id = match self.params.network_type().chain() {
+                        consensus::Chain::Zcash => upsert_address(
+                            self.conn.borrow(),
+                            &self.params,
+                            account.internal_id(),
+                            diversifier_index,
+                            &address,
+                            Some(exposed_at),
+                            true,
+                        )?,
+                        consensus::Chain::Tcash => {
+                            wallet::tcash_address_requests::upsert_requested_address(
+                                self.conn.borrow(),
+                                &self.params,
+                                &account,
+                                diversifier_index,
+                                &address,
+                                exposed_at,
+                            )?
+                        }
+                    };
+                    wallet::tcash_address_requests::record_request(
                         self.conn.borrow(),
-                        &self.params,
-                        account.internal_id(),
-                        diversifier_index,
+                        address_id,
                         &address,
-                        Some(chain_tip_height.unwrap_or(account.birthday())),
-                        true,
                     )?;
 
                     Ok(Some(address))

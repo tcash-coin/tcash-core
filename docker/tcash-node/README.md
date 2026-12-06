@@ -6,24 +6,40 @@ is built for `linux/amd64` and `linux/arm64`. Testnet coins have no value, and t
 
 ## Run it
 
-**Which image.** `:testnet` is a moving tag: it always names the newest release, and whoever
-can push to the registry can move it. For a node you leave running, use the release's version
-tag, or better its digest from the release notes (`ghcr.io/tcash-coin/tcash-node@sha256:<digest>`):
-a digest names exactly one image, and Docker checks it on every pull. Compare the digest with the
-one in the release notes, which come with the signed release files ([RELEASING.md](../../release/RELEASING.md),
-"Signing"). `--restart unless-stopped` restarts the image you started; it never pulls a new one.
+**Which image: pull it by digest.** Each release lists the image's digests in `IMAGE-DIGESTS`, a
+file covered by the release's signed `SHA256SUMS` (PLAN P56 (6); the image itself is not
+cosign-signed). A digest names exactly one image, and Docker checks it on every pull, so running
+`ghcr.io/tcash-coin/tcash-node@sha256:<digest>` with the multi-arch index digest from a verified
+`IMAGE-DIGESTS` runs exactly the release's image. `:testnet` is only a moving tag: it names the
+newest Testnet release, and whoever can push to the registry can move it; use it to try the image,
+not for a node you leave running. `--restart unless-stopped` restarts the image you started; it
+never pulls a new one.
 
-Sync with the Testnet (the same line works in PowerShell, cmd, macOS and Linux shells):
+Get and check the digest (on Linux; on macOS `shasum -a 256` instead of `sha256sum`), with the
+release's `SHA256SUMS`, `SHA256SUMS.minisig` and `IMAGE-DIGESTS` downloaded from its GitHub release
+page and the release public key from the release notes:
+
+```sh
+minisign -V -P <TCASH release public key> -m SHA256SUMS    # Signature and comment signature verified
+sha256sum -c --ignore-missing SHA256SUMS                   # IMAGE-DIGESTS: OK
+grep 'multi-arch index' IMAGE-DIGESTS                       # ghcr.io/tcash-coin/tcash-node:<version>  sha256:<digest>  multi-arch index
+```
+
+Sync with the Testnet (the same line works in PowerShell, cmd, macOS and Linux shells), with
+`<digest>` the index digest from `IMAGE-DIGESTS`:
 
 ```
-docker run -d --name tcash-node --restart unless-stopped -v tcash-data:/data ghcr.io/tcash-coin/tcash-node:testnet
+docker run -d --name tcash-node --restart unless-stopped -v tcash-data:/data ghcr.io/tcash-coin/tcash-node@sha256:<digest>
 ```
 
 Sync and mine: add your TCASH Testnet address.
 
 ```
-docker run -d --name tcash-node --restart unless-stopped -v tcash-data:/data -e MINER_ADDRESS=<your tcpqtest1... address> ghcr.io/tcash-coin/tcash-node:testnet
+docker run -d --name tcash-node --restart unless-stopped -v tcash-data:/data -e MINER_ADDRESS=<your tcpqtest1... address> ghcr.io/tcash-coin/tcash-node@sha256:<digest>
 ```
+
+To upgrade, `docker rm -f tcash-node` and `docker run` again with the new release's digest (the
+chain is kept in the volume).
 
 | To | Run |
 |---|---|
@@ -40,7 +56,7 @@ The image includes the offline key tool `tcash-keygen`. This prints a new 24-wor
 its addresses, with the container cut off from the network:
 
 ```
-docker run --rm --network none ghcr.io/tcash-coin/tcash-node:testnet tcash-keygen new --network testnet --print-seed
+docker run --rm --network none ghcr.io/tcash-coin/tcash-node@sha256:<digest> tcash-keygen new --network testnet --print-seed
 ```
 
 Write the seed phrase down and keep it private: it is the only way to spend what you mine. Use the
@@ -55,7 +71,7 @@ All settings are environment variables (`-e NAME=value`), and all are optional.
 | Variable | Default | Meaning |
 |---|---|---|
 | `MINER_ADDRESS` | not set: no mining | A TCASH Testnet address: `tcpqtest1…` (post-quantum transparent, recommended), `tcutest1…` (unified) or `Tm…` (legacy transparent). When set, the built-in miner is on. The container refuses to start with a Zcash address, a TCASH Mainnet or Regtest address, or an address zebrad can't mine to |
-| `TCASH_PEERS` | `testnet.seeder.tcash.one:18533` (the Testnet DNS seeder) | Comma-separated `host:port` list of first peers. Fallback: `peers.testnet.tcash.one:18533`. Empty means no peers |
+| `TCASH_PEERS` | `testnet.seeder.tcash.one:18533` (the Testnet DNS seeder) | Comma-separated `host:port` list of first peers. Fallback: `peers.testnet.tcash.one:18533`. Empty means no peers (a miner then never mines) |
 | `EXTERNAL_ADDR` | advertise nothing | Your public `<ip>:18533`, if you forward the P2P port and want inbound connections. Also add `-p 18533:18533` |
 | `COINBASE_TAG` | none | Up to 40 characters added to the coinbase of blocks you mine |
 | `HEALTH_MIN_PEERS` | `1` | Peers needed for Docker to report the container `healthy` |
@@ -73,9 +89,16 @@ What the defaults do:
   address of its own, which is right behind a home router or Docker's NAT (operators.md section 5).
   No port needs to be published.
 - **Mining:** the built-in miner uses one CPU thread and about 144 MB of RAM
-  ([mining.md](../../docs/tcash/mining.md)). **A miner that has no peers mines alone, on its own
-  chain** ("TCASH Testnet solo mining" in the log); when it meets the network again, the longer
-  chain wins. If your node can't reach any peer, fix that before mining.
+  ([mining.md](../../docs/tcash/mining.md)). **A miner that has no peers waits and mines nothing**
+  ("the internal miner waits for peers" in the log), so a node that can't reach the network
+  never mines a private chain of its own. If it isn't mining, check that it has peers (the
+  container's health, or `zebrad`'s log). With `TCASH_PEERS=` (no peers) the miner never mines;
+  only a network's own bootstrap node mines alone, with `SOLO_BOOTSTRAP=1` (or its own
+  `zebrad.toml` setting `tcash_testnet_solo_bootstrap = true`; mining.md, "Mining with no peers").
+- **Isolated test networks:** a chain that isn't the public Testnet needs `CHECKPOINT_SYNC=0` on every
+  node (the built-in Testnet checkpoints reject any other chain below them; with it off, every block
+  is fully verified). `docker/tcash-node/test-image.sh` runs its miner with `SOLO_BOOTSTRAP=1
+  CHECKPOINT_SYNC=0` and its second node with `CHECKPOINT_SYNC=0`.
 - **Health:** Docker reports `healthy` when zebrad has at least `HEALTH_MIN_PEERS` live peers.
 
 ## Build the image
@@ -128,8 +151,9 @@ docker buildx imagetools inspect ghcr.io/tcash-coin/tcash-node:<version>   # lis
 
 Pushing needs `docker login ghcr.io` with a token that may write packages in `tcash-coin`.
 [RELEASING.md](../../release/RELEASING.md) has the release procedure, including the tags. The
-image is not signed yet: whether it will be (cosign, or its digest in the signed `SHA256SUMS`) is
-decided with the release (PLAN P49 (7)); until then the release notes give its digest.
+image is verified through its digests (decided, PLAN P56 (6)): once it is pushed, the release's
+`IMAGE-DIGESTS` is generated from the registry (RELEASING.md, "Release order", step 3) and listed
+in `SHA256SUMS` before that is signed; the image is not cosign-signed.
 
 ## Test
 

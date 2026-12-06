@@ -67,7 +67,7 @@ fn home_and_config(kp: &minisign::KeyPair) -> (tempfile::TempDir, Home, Config) 
     let d = tempfile::tempdir().unwrap();
     let home = Home::at(d.path().join("home"));
     let mut config = Config::new(Network::Regtest);
-    config.release.trusted_public_keys = vec![kp.pk.to_base64()];
+    config.release.library_public_keys = vec![kp.pk.to_base64()];
     (d, home, config)
 }
 

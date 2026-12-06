@@ -17,7 +17,7 @@ static BUILD_VERSION: LazyLock<String> = LazyLock::new(|| build_version().to_str
 #[derive(Debug, clap::Parser)]
 #[clap(
     version = BUILD_VERSION.as_str(),
-    author="Zcash Foundation <zebra@zfnd.org>",
+    author = crate::application::TCASH_AUTHOR,
     help_template = "\
 {name} {version}\n
 {author}\n

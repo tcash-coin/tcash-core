@@ -38,7 +38,7 @@ use crate::{
         chain::Chain,
         database::{DbConnection, DbHandle},
         json_rpc::{
-            payments::{IncompatiblePrivacyPolicy, PrivacyPolicy, SendResult},
+            payments::{IncompatiblePrivacyPolicy, PrivacyPolicy, SendResult, broadcast_failed},
             server::LegacyCode,
         },
         keystore::KeyStore,
@@ -382,10 +382,10 @@ pub(super) async fn run<C: Chain>(
 
     let broadcast = APP.config().external.broadcast();
     if broadcast {
-        chain.broadcast_transaction(&tx).await.map_err(|e| {
-            LegacyCode::Wallet
-                .with_message(format!("SendTransaction: Transaction commit failed:: {e}"))
-        })?;
+        chain
+            .broadcast_transaction(&tx)
+            .await
+            .map_err(|e| broadcast_failed(e, &[tx.txid()]))?;
     }
     Ok(SendResult::new(vec![tx.txid()], broadcast))
 }

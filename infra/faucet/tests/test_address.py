@@ -155,6 +155,41 @@ class Pays(unittest.TestCase):
                 A.parse(bad, "testnet")
             self.assertEqual(ctx.exception.code, "invalid")
 
+    def test_pq3_only_canonical(self):
+        # Audit CR-03, as librustzcash: only the exact encoding of the data. Non-zero padding, a surplus 5-bit
+        # group and the uppercase form are refused (all checksum-valid).
+        def from_values(hrp, values):
+            polymod = A._polymod(A._hrp_expand(hrp) + values + [0] * 6) ^ A.BECH32M_CONST
+            checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+            return hrp + "1" + "".join(A.BECH32_CHARSET[d] for d in values + checksum)
+
+        data = bytes([1]) + bytes([0x42] * 32)
+        values = A._convertbits(data, 8, 5, True)
+        self.assertEqual(len(values), 53)
+        canonical = from_values("tcpqtest", values)
+        self.assertEqual(canonical, A.bech32m_encode("tcpqtest", data))
+        self.assertEqual(A.parse(canonical, "testnet").text, canonical)
+        padded = values[:-1] + [values[-1] | 1]
+        for bad in (
+            from_values("tcpqtest", padded),
+            from_values("tcpqtest", values + [0]),
+            from_values("tcpqtest", values + [1]),
+            canonical.upper(),
+        ):
+            self.assertNotEqual(bad, canonical)
+            with self.assertRaises(A.AddressError) as ctx:
+                A.parse(bad, "testnet")
+            self.assertEqual(ctx.exception.code, "invalid")
+        # The Rust test vectors (librustzcash zcash_address tcash_tests, Mainnet, same data).
+        self.assertEqual(
+            A.bech32m_encode("tcpq", data), "tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyy8d4t0l"
+        )
+        for bad in (
+            "tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpy96mp7jd",
+            "tcpq1q9pyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyyplt2gz0",
+        ):
+            self.assertIsNone(A.bech32_decode(bad))
+
     def test_pq3_other_networks(self):
         for hrp in ("tcpq", "tcpqregtest"):
             with self.assertRaises(A.AddressError) as ctx:

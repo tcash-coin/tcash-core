@@ -236,7 +236,7 @@ pub fn docker_alternative(pool: &PoolUrl, user: &str, threads: u32) -> String {
 }
 
 /// The miner's hash rate and shares since it last started, from its log.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinerStats {
     /// Equihash solutions per second (the hash rate), from the latest speed report.
     pub hashrate_sols: Option<f64>,
@@ -287,17 +287,16 @@ pub fn rejection(reason: &str) -> Rejection {
     }
 }
 
-/// Reads [`MinerStats`] from nheqminer's log text after the last start banner.
-pub fn parse_log(text: &str) -> MinerStats {
-    let since = text
-        .rfind(crate::process::START_BANNER)
-        .map(|i| &text[i..])
-        .unwrap_or(text);
-    let mut s = MinerStats::default();
-    for line in since.lines() {
+impl crate::logscan::LogState for MinerStats {
+    /// One line of nheqminer's log; a start banner begins a new run.
+    fn line(&mut self, line: &str) {
+        if line.contains(crate::process::START_BANNER) {
+            *self = MinerStats::default();
+            return;
+        }
         let line = strip_ansi(line);
         if line.contains("Accepted share #") {
-            s.shares_accepted += 1;
+            self.shares_accepted += 1;
         } else if let Some(rest) = line.split("Rejected share #").nth(1) {
             // "Rejected share #3 (job not found)"
             let reason = rest
@@ -305,9 +304,9 @@ pub fn parse_log(text: &str) -> MinerStats {
                 .map(|(_, r)| r.rsplit_once(')').map_or(r, |(r, _)| r))
                 .unwrap_or("");
             match rejection(reason) {
-                Rejection::Invalid => s.shares_rejected += 1,
-                Rejection::Stale => s.shares_stale += 1,
-                Rejection::Duplicate => s.shares_duplicate += 1,
+                Rejection::Invalid => self.shares_rejected += 1,
+                Rejection::Stale => self.shares_stale += 1,
+                Rejection::Duplicate => self.shares_duplicate += 1,
             }
         } else if let Some(rest) = line.split("Speed [").nth(1) {
             // "Speed [15 sec]: 12.5 I/s, 23.4 Sols/s"
@@ -318,18 +317,26 @@ pub fn parse_log(text: &str) -> MinerStats {
                     .and_then(|p| p.split_whitespace().next())
                     .and_then(|n| n.parse::<f64>().ok())
             };
-            s.iterations_per_sec = num_before("I/s").or(s.iterations_per_sec);
-            s.hashrate_sols = num_before("Sols/s").or(s.hashrate_sols);
+            self.iterations_per_sec = num_before("I/s").or(self.iterations_per_sec);
+            self.hashrate_sols = num_before("Sols/s").or(self.hashrate_sols);
         }
+    }
+}
+
+/// Reads [`MinerStats`] from nheqminer's log text after the last start banner.
+pub fn parse_log(text: &str) -> MinerStats {
+    use crate::logscan::LogState;
+    let mut s = MinerStats::default();
+    for line in text.lines() {
+        s.line(line);
     }
     s
 }
 
-/// The stats of the miner whose log is `log`.
+/// The stats of the miner whose log is `log`, read incrementally: only the lines added since
+/// the last reading, the counts kept in `<log>.scan` ([`crate::logscan`], audit S17).
 pub fn stats(log: &Path) -> MinerStats {
-    std::fs::read(log)
-        .map(|b| parse_log(&String::from_utf8_lossy(&b)))
-        .unwrap_or_default()
+    crate::logscan::scan(log)
 }
 
 fn strip_ansi(s: &str) -> String {

@@ -44,7 +44,9 @@ module.exports = function(logger, portalConfig, poolConfigs){
 				if (url_parms.length > 0) {
 					var history = {};
 					var workers = {};
-					var address = url_parms[1] || null;
+					// TCASH (CHANGES POOL-7, audit FC-22/FC-33f): only an address-shaped value
+					// reaches the Redis HSCAN MATCH patterns.
+					var address = require('./websiteSecurity.js').minerAddress(url_parms[1] || '');
 					//res.end(portalStats.getWorkerStats(address));
 					if (address != null && address.length > 0) {
 						// make sure it is just the miners address

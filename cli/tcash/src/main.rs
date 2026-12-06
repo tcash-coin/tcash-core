@@ -98,6 +98,10 @@ enum NodeCmd {
         #[arg(long, value_enum, default_value = "node")]
         component: LogComponent,
     },
+    /// Delete this network's node state (the chain the node has stored) and nothing else: not the
+    /// wallet, not config.toml. Stops the node and wallet first; the next `node start` syncs the
+    /// chain again. Asks for confirmation (or --yes).
+    Reset,
 }
 
 #[derive(Debug, Subcommand)]
@@ -287,6 +291,7 @@ impl Command {
                     NodeCmd::Stop => "stop",
                     NodeCmd::Status => "status",
                     NodeCmd::Logs { .. } => "logs",
+                    NodeCmd::Reset => "reset",
                 }
             ),
             Command::Mine(c) => format!(
@@ -345,6 +350,8 @@ fn main() {
 
 fn run(ui: &Ui, command: Command) -> Result<Done, Error> {
     let home = Home::locate()?;
+    // Audit S9: the logs of running processes stay bounded (copy-truncate, never fails).
+    tcash_core::process::rotate_logs(&home.logs_dir());
     match command {
         Command::Init {
             network,

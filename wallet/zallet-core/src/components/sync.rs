@@ -192,7 +192,7 @@ impl WalletSync {
 
         // Manage the boundary between the `steady_state` and `recover_history` tasks with
         // an atomic.
-        let current_boundary = Arc::new(AtomicU32::new(starting_boundary.into()));
+        let current_boundary = Arc::new(SyncBoundary::new(starting_boundary));
 
         // Wake the data-requests task after sync steps that can add or unblock requests.
         let data_request_signal = Arc::new(Notify::new());
@@ -370,6 +370,61 @@ fn publish_fully_synced(
 
 fn update_boundary(current_boundary: BlockHeight, tip_height: BlockHeight) -> BlockHeight {
     current_boundary.max(tip_height - 100)
+}
+
+/// The boundary between the [`steady_state`] and [`recover_history`] tasks' regions of the
+/// chain: history recovery scans below it, steady state at and above it.
+struct SyncBoundary {
+    height: AtomicU32,
+    /// TCASH WR4: notified when the boundary moves up, so that history recovery, which
+    /// otherwise checks for work every 30 s, starts on the blocks now below it.
+    raised: Notify,
+}
+
+impl SyncBoundary {
+    fn new(height: BlockHeight) -> Self {
+        Self {
+            height: AtomicU32::new(height.into()),
+            raised: Notify::new(),
+        }
+    }
+
+    fn get(&self) -> BlockHeight {
+        BlockHeight::from_u32(self.height.load(Ordering::SeqCst))
+    }
+
+    /// Ratchets the boundary up to follow the chain tip `tip_height` (see
+    /// [`update_boundary`]), waking history recovery if it moved.
+    fn follow_tip(&self, tip_height: BlockHeight) {
+        let target = u32::from(update_boundary(BlockHeight::from_u32(0), tip_height));
+        if self.height.fetch_max(target, Ordering::SeqCst) < target {
+            self.raised.notify_one();
+        }
+    }
+}
+
+/// TCASH WR4: while steady state streams the mempool, how often it checks whether scan work was
+/// queued at or above the boundary with history recovery (a new account's or a PQ3 gap's rescan,
+/// a range extended around a note history recovery found), which it then scans without waiting
+/// for the next block. (Shorter in tests, which wait for it.)
+const QUEUED_SCAN_CHECK_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
+
+/// The next range queued for scanning that is steady state's to scan, given the wallet's tip
+/// `wallet_tip` and the boundary with history recovery (see [`select_initial_scan_range`]).
+fn queued_scan_range(
+    db_data: &DbConnection,
+    wallet_tip: BlockHeight,
+    boundary: BlockHeight,
+) -> Result<Option<ScanRange>, SyncError> {
+    Ok(select_initial_scan_range(
+        db_data.suggest_scan_ranges()?,
+        wallet_tip,
+        boundary,
+    ))
 }
 
 /// Selects the next scan range for [`initialize`]'s catch-up loop from the wallet's
@@ -961,7 +1016,7 @@ async fn steady_state<C: Chain>(
     params: &Network,
     db_data: &mut DbConnection,
     mut prev_tip: ChainBlock,
-    lower_boundary: Arc<AtomicU32>,
+    lower_boundary: Arc<SyncBoundary>,
     data_request_signal: Arc<Notify>,
     decryptor: WalletDecryptorHandle,
     shutdown_height: Option<BlockHeight>,
@@ -1109,15 +1164,16 @@ async fn steady_state<C: Chain>(
 }
 
 /// Performs one pass of [`steady_state`]: captures a fresh chain view, applies any new or
-/// reorged blocks to the wallet (advancing `prev_tip`), then streams the mempool until the
-/// view's tip changes.
+/// reorged blocks to the wallet (advancing `prev_tip`), scans the ranges queued at or above the
+/// boundary with history recovery, then streams the mempool until the view's tip changes or more
+/// such scan work is queued (TCASH WR4).
 #[allow(clippy::too_many_arguments)]
 async fn steady_state_iteration<C: Chain>(
     chain: &C,
     params: &Network,
     db_data: &mut DbConnection,
     prev_tip: &mut ChainBlock,
-    lower_boundary: &AtomicU32,
+    lower_boundary: &SyncBoundary,
     data_request_signal: &Notify,
     decryptor: &WalletDecryptorHandle,
     shutdown_height: Option<BlockHeight>,
@@ -1164,6 +1220,16 @@ async fn steady_state_iteration<C: Chain>(
         );
     }
 
+    // TCASH WR4: the boundary with history recovery follows the view's tip on every pass where
+    // the view is not behind the wallet, not only when the tip changes. `initialize` sets it from
+    // its own view's tip, which can lag (a boundary of 0); steady state then starts from a tip
+    // that view caught up to, and with no new block the boundary stayed there, so history
+    // recovery scanned nothing. Not from a tip the view lacks (the node's live tip, or the
+    // wallet's own): history recovery reads its blocks through the view.
+    if !node_behind {
+        lower_boundary.follow_tip(current_tip.height());
+    }
+
     if node_behind {
         if *waiting_for_node != Some(current_tip) {
             if let Some(live_tip) = live_tip {
@@ -1208,17 +1274,6 @@ async fn steady_state_iteration<C: Chain>(
             current_tip.height(),
             current_tip.hash()
         );
-        lower_boundary
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current_boundary| {
-                Some(
-                    update_boundary(
-                        BlockHeight::from_u32(current_boundary),
-                        current_tip.height(),
-                    )
-                    .into(),
-                )
-            })
-            .expect("closure always returns Some");
         status.set_tip(current_tip.height());
 
         // Find where the wallet's history rejoins the backend's best chain.
@@ -1321,12 +1376,22 @@ async fn steady_state_iteration<C: Chain>(
     // adds addresses that blocks already scanned may pay) also covers blocks at or above the
     // boundary, which
     // `recover_history` leaves to this task and which only `initialize` would otherwise scan, at
-    // the next start. Scan one such range per iteration, once the wallet is at the node's tip.
+    // the next start. Scan such ranges once the wallet is at the node's tip.
+    //
+    // TCASH WR4: all of them, not one per pass: a pass ends only when the tip changes, so with no
+    // new block the rest waited for good (the CLI E2E's restore stopped at 117 of 218), and on a
+    // live chain a restore went one range per block. Each scan can queue more (a range extended
+    // around a note found), so the queue is read again after each. A range that is still queued
+    // after its scan (the view could not serve it) is left to a later pass, rather than retried
+    // here in a tight loop.
     if !node_behind {
-        let boundary = BlockHeight::from_u32(lower_boundary.load(Ordering::SeqCst));
-        if let Some(range) =
-            select_initial_scan_range(db_data.suggest_scan_ranges()?, prev_tip.height(), boundary)
+        let mut scanned: Option<ScanRange> = None;
+        while let Some(range) = queued_scan_range(db_data, prev_tip.height(), lower_boundary.get())?
         {
+            if scanned.as_ref() == Some(&range) {
+                debug!("Queued range {range} is still queued after its scan; retrying later");
+                break;
+            }
             info!("Scanning queued range {} again", range);
             let rescan_view = chain.snapshot().await.map_err(SyncError::Chain)?;
             if let ControlFlow::Break(boundary) = steps::scan_blocks(
@@ -1342,6 +1407,9 @@ async fn steady_state_iteration<C: Chain>(
                 return Ok(ControlFlow::Break(boundary));
             }
             data_request_signal.notify_one();
+            scanned = Some(range);
+            // Let other tasks (and an abort) in between ranges.
+            tokio::task::yield_now().await;
         }
     }
     if !node_behind || only_view_behind {
@@ -1380,16 +1448,40 @@ async fn steady_state_iteration<C: Chain>(
         Some(mempool_stream) => {
             info!("Reached chain tip, streaming mempool");
             tokio::pin!(mempool_stream);
+            let wallet_tip = prev_tip.height();
             let stream_mempool = async {
-                while let Some(tx) = mempool_stream.try_next().await.map_err(SyncError::Chain)? {
-                    info!("Scanning mempool tx {}", tx.txid());
-                    // TODO: Route individual-transaction scanning through the batch
-                    // decryptor (`Handle::queue_tx`) once a single-tx store path exists.
-                    // See zcash/zallet#477.
-                    decrypt_and_store_transaction(params, db_data, &tx, None)?;
-                    // This stream stays open until the tip changes. Notify now so requests do
-                    // not wait for the next block.
-                    data_request_signal.notify_one();
+                // TCASH WR4: scan work queued meanwhile at or above the boundary (see
+                // `QUEUED_SCAN_CHECK_INTERVAL`) ends the stream, so that the next pass scans it;
+                // the stream of a tip that does not change would otherwise hold it until a block.
+                // Not while the node is behind: steady state scans nothing then.
+                let mut queue_check = time::interval(QUEUED_SCAN_CHECK_INTERVAL);
+                queue_check.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+                // The first tick completes immediately; the queue was just drained.
+                queue_check.tick().await;
+                loop {
+                    tokio::select! {
+                        tx = mempool_stream.try_next() => {
+                            let Some(tx) = tx.map_err(SyncError::Chain)? else {
+                                break;
+                            };
+                            info!("Scanning mempool tx {}", tx.txid());
+                            // TODO: Route individual-transaction scanning through the batch
+                            // decryptor (`Handle::queue_tx`) once a single-tx store path exists.
+                            // See zcash/zallet#477.
+                            decrypt_and_store_transaction(params, db_data, &tx, None)?;
+                            // This stream stays open until the tip changes. Notify now so
+                            // requests do not wait for the next block.
+                            data_request_signal.notify_one();
+                        }
+                        _ = queue_check.tick(), if !node_behind => {
+                            if let Some(range) =
+                                queued_scan_range(db_data, wallet_tip, lower_boundary.get())?
+                            {
+                                debug!("Range {range} was queued for scanning; scanning it now");
+                                break;
+                            }
+                        }
+                    }
                 }
                 Ok::<_, SyncError>(())
             };
@@ -1403,7 +1495,7 @@ async fn steady_state_iteration<C: Chain>(
             }
 
             // Mempool stream ended, signalling that the chain tip has changed (or, while only
-            // the view is behind, the node is due to be asked again).
+            // the view is behind, the node is due to be asked again; or scan work was queued).
         }
         // The chain tip already changed since this view was captured; loop around
         // immediately to observe it.
@@ -1438,7 +1530,7 @@ async fn recover_history<C: Chain>(
     chain: C,
     params: &Network,
     db_data: &mut DbConnection,
-    upper_boundary: Arc<AtomicU32>,
+    upper_boundary: Arc<SyncBoundary>,
     data_request_signal: Arc<Notify>,
     decryptor: WalletDecryptorHandle,
     batch_size: u32,
@@ -1456,18 +1548,22 @@ async fn recover_history<C: Chain>(
     loop {
         // Get the next suggested scan range. We drop the rest because we re-fetch the
         // entire list regularly.
-        let upper_boundary = BlockHeight::from_u32(upper_boundary.load(Ordering::Acquire));
+        let boundary = upper_boundary.get();
         let scan_range = match db_data
             .suggest_scan_ranges()?
             .into_iter()
-            .filter_map(|r| r.truncate_end(upper_boundary))
+            .filter_map(|r| r.truncate_end(boundary))
             .next()
         {
             Some(r) => r,
             None => {
                 // Wait for scan ranges to become available.
                 debug!("No scan ranges, sleeping");
-                interval.tick().await;
+                // TCASH WR4: or until steady state raises the boundary above queued blocks.
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = upper_boundary.raised.notified() => {}
+                }
                 continue;
             }
         };
@@ -1787,23 +1883,23 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use super::{
-        ChainError, PendingWalletSyncTasks, SyncError, SyncStatus, TREE_RECOVERY_LADDER,
-        TreeRecovery, WalletSync, is_chain_height_unknown, is_retryable, is_tree_divergence,
-        node_is_behind, record_chain_tip, resume_point, rewind_step, rewound_tip,
-        select_initial_scan_range, status, steady_state, steady_state_iteration,
+        ChainError, PendingWalletSyncTasks, SyncBoundary, SyncError, SyncStatus,
+        TREE_RECOVERY_LADDER, TreeRecovery, WalletSync, is_chain_height_unknown, is_retryable,
+        is_tree_divergence, node_is_behind, record_chain_tip, resume_point, rewind_step,
+        rewound_tip, select_initial_scan_range, status, steady_state, steady_state_iteration,
         tree_recovery_target,
     };
     use crate::{
         components::{
             TaskHandle,
-            chain::{ChainBlock, MockChain, MockNode},
+            chain::{Chain as _, ChainBlock, MockBlocks, MockChain, MockNode},
             database::Database,
         },
         config::ZalletConfig,
         error::{Error, ErrorKind},
     };
     use shardtree::error::{QueryError, ShardTreeError};
-    use std::sync::{Arc, atomic::AtomicU32};
+    use std::sync::Arc;
     use tokio::sync::Notify;
     use zcash_client_backend::data_api::scanning::{ScanPriority, ScanRange};
     use zcash_primitives::block::BlockHash;
@@ -2172,7 +2268,7 @@ mod tests {
         // loop never updates `prev_tip`, leaving `tip_changed` true on every
         // subsequent iteration as well.
         let prev_tip = ChainBlock::new(BlockHeight::from_u32(0), BlockHash([0xff; 32]));
-        let lower_boundary = Arc::new(AtomicU32::new(0));
+        let lower_boundary = Arc::new(SyncBoundary::new(h(0)));
         let data_request_signal = Arc::new(Notify::new());
 
         let steady_state_task = tokio::spawn(async move {
@@ -2231,7 +2327,7 @@ mod tests {
         let params = config.consensus.network();
         let (status, reader) = status::channel(config.sync.lock_threshold());
         let mut db_data = database.handle().await.expect("opens the wallet database");
-        let lower_boundary = AtomicU32::new(0);
+        let lower_boundary = SyncBoundary::new(h(0));
         let data_request_signal = Notify::new();
 
         // The wallet was synced at 200 (an empty wallet holds no block at 100, so a node tip
@@ -2312,7 +2408,7 @@ mod tests {
         drop(decryptor_engine);
         let params = config.consensus.network();
         let mut db_data = database.handle().await.expect("opens the wallet database");
-        let lower_boundary = AtomicU32::new(0);
+        let lower_boundary = SyncBoundary::new(h(0));
         let data_request_signal = Notify::new();
         // Above Sapling activation on Mainnet, so that the empty wallet records its tip (with no
         // accounts, the wallet counts as fully synced to it).
@@ -2413,7 +2509,7 @@ mod tests {
             &params,
             db_data.as_mut(),
             &mut prev_tip,
-            &AtomicU32::new(0),
+            &SyncBoundary::new(h(0)),
             &Notify::new(),
             &decryptor,
             None,
@@ -2496,7 +2592,7 @@ mod tests {
         drop(decryptor_engine);
         let params = config.consensus.network();
         let mut db_data = database.handle().await.expect("opens the wallet database");
-        let lower_boundary = AtomicU32::new(0);
+        let lower_boundary = SyncBoundary::new(h(0));
         let data_request_signal = Notify::new();
         let (wallet_height, view_height) = (h(1_000_200), h(1_000_100));
         let wallet_tip = ChainBlock::new(wallet_height, BlockHash([0xff; 32]));
@@ -2570,7 +2666,7 @@ mod tests {
         drop(decryptor_engine);
         let params = config.consensus.network();
         let mut db_data = database.handle().await.expect("opens the wallet database");
-        let lower_boundary = AtomicU32::new(0);
+        let lower_boundary = SyncBoundary::new(h(0));
         let data_request_signal = Notify::new();
         let (wallet_height, view_height) = (h(1_000_200), h(1_000_100));
         let wallet_tip = ChainBlock::new(wallet_height, BlockHash([0xff; 32]));
@@ -2647,6 +2743,336 @@ mod tests {
             },
             "the node no longer has the wallet's tip"
         );
+    }
+
+    /// TCASH WR4: the tip of the restore tests' chain: the CLI E2E's restore step restored a
+    /// wallet over 218 blocks, with no new block coming.
+    const RESTORE_TIP: u32 = 218;
+
+    /// TCASH WR4: how long the restore tests give the wallet to scan the chain (it needs well
+    /// under a second; the stalls these tests catch never end).
+    const RESTORE_DEADLINE: Duration = Duration::from_secs(20);
+
+    /// TCASH WR4: a TCASH Regtest wallet with one account born at block 1 (as `z_recoveraccounts`
+    /// makes it), its chain tip recorded at [`RESTORE_TIP`] (so its whole history is queued for
+    /// scanning), its batch decryptor running, and the chain's blocks.
+    struct RestoredWallet {
+        _datadir: tempfile::TempDir,
+        config: ZalletConfig,
+        database: Database,
+        decryptor: super::WalletDecryptorHandle,
+        decryptor_task: tokio::task::JoinHandle<()>,
+        blocks: Arc<MockBlocks>,
+    }
+
+    impl RestoredWallet {
+        async fn new() -> Self {
+            use secrecy::SecretVec;
+            use zcash_client_backend::data_api::{
+                AccountBirthday, WalletWrite as _, chain::ChainState,
+            };
+
+            crate::i18n::load_languages(&[]);
+            let datadir = tempfile::tempdir().expect("creates temporary data directory");
+            let mut config = ZalletConfig {
+                datadir: Some(datadir.path().to_path_buf()),
+                ..Default::default()
+            };
+            config.consensus.network = zcash_protocol::consensus::NetworkType::TcashRegtest;
+            let database = Database::open(&config)
+                .await
+                .expect("creates a wallet database");
+            let params = config.consensus.network();
+            let blocks = Arc::new(MockBlocks::new(params, RESTORE_TIP));
+
+            let mut db_data = database.handle().await.expect("opens the wallet database");
+            let birthday = AccountBirthday::from_parts(
+                ChainState::empty(h(0), blocks.hash(h(0)).expect("has genesis")),
+                None,
+            );
+            db_data
+                .as_mut()
+                .create_account("restored", &SecretVec::new(vec![7; 32]), &birthday, None)
+                .expect("creates the account");
+            db_data
+                .as_mut()
+                .update_chain_tip(h(RESTORE_TIP))
+                .expect("records the tip");
+
+            let (decryptor, decryptor_engine) = WalletSync::build_decryptor();
+            let decryptor_task = tokio::spawn(async move {
+                let _ = super::batch_decryptor(params, db_data.as_mut(), decryptor_engine).await;
+            });
+            Self {
+                _datadir: datadir,
+                config,
+                database,
+                decryptor,
+                decryptor_task,
+                blocks,
+            }
+        }
+
+        fn params(&self) -> crate::network::Network {
+            self.config.consensus.network()
+        }
+
+        /// The chain, at [`RESTORE_TIP`] for good, with a node whose mempool stream stays open
+        /// (a tip that never changes never ends it) if `open_mempool` (otherwise views serve no
+        /// mempool stream).
+        fn chain(&self, open_mempool: bool) -> MockChain {
+            let chain = MockChain::reporting_on(self.params(), Vec::new(), RESTORE_TIP)
+                .with_blocks(self.blocks.clone());
+            if open_mempool {
+                chain.with_node(Arc::new(MockNode {
+                    open_mempool_stream: true,
+                    ..Default::default()
+                }))
+            } else {
+                chain
+            }
+        }
+
+        /// The chain's tip block.
+        fn tip(&self) -> ChainBlock {
+            ChainBlock::new(
+                h(RESTORE_TIP),
+                self.blocks.hash(h(RESTORE_TIP)).expect("has the tip"),
+            )
+        }
+
+        /// Scans `range` as a sync task does.
+        async fn scan(&self, range: std::ops::Range<u32>) {
+            let mut db_data = self
+                .database
+                .handle()
+                .await
+                .expect("opens the wallet database");
+            let flow = super::steps::scan_blocks(
+                self.chain(false).snapshot().await.expect("a view"),
+                db_data.as_mut(),
+                &self.params(),
+                &ScanRange::from_parts(h(range.start)..h(range.end), ScanPriority::Historic),
+                &self.decryptor,
+                None,
+            )
+            .await
+            .expect("scans the blocks");
+            assert!(flow.is_continue());
+        }
+
+        /// The block ranges the wallet still has to scan, lowest first.
+        async fn unscanned(&self) -> Vec<std::ops::Range<u32>> {
+            let db_data = self
+                .database
+                .handle()
+                .await
+                .expect("opens the wallet database");
+            let mut ranges =
+                zcash_client_backend::data_api::WalletRead::suggest_scan_ranges(db_data.as_ref())
+                    .expect("reads the scan queue")
+                    .into_iter()
+                    .map(|r| u32::from(r.block_range().start)..u32::from(r.block_range().end))
+                    .collect::<Vec<_>>();
+            ranges.sort_by_key(|r| r.start);
+            ranges
+        }
+
+        /// The height `getwalletstatus` reports the wallet fully synced to (its
+        /// `fully_synced_height`, which the `tcash` CLI compares with the node's tip).
+        async fn fully_synced(&self) -> Option<BlockHeight> {
+            let db_data = self
+                .database
+                .handle()
+                .await
+                .expect("opens the wallet database");
+            super::fully_synced_height(
+                zcash_client_backend::data_api::WalletRead::block_fully_scanned(db_data.as_ref())
+                    .expect("reads the scanned height")
+                    .map(|m| m.block_height()),
+                true,
+                Some(h(RESTORE_TIP)),
+            )
+        }
+
+        /// Waits until the wallet has nothing left to scan, failing after [`RESTORE_DEADLINE`].
+        async fn wait_until_scanned(&self) {
+            let scanned = async {
+                while !self.unscanned().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            if tokio::time::timeout(RESTORE_DEADLINE, scanned)
+                .await
+                .is_err()
+            {
+                panic!(
+                    "the wallet still has {:?} to scan after {RESTORE_DEADLINE:?} (fully synced \
+                     to {:?})",
+                    self.unscanned().await,
+                    self.fully_synced().await,
+                );
+            }
+        }
+    }
+
+    impl Drop for RestoredWallet {
+        fn drop(&mut self) {
+            self.decryptor_task.abort();
+        }
+    }
+
+    /// TCASH WR4 (the CLI E2E's restore stalled at 117): with no new block coming, steady state
+    /// scans every range queued at or above the boundary with recovery (here two, left between
+    /// what history recovery and steady state had scanned), not one per pass, and does not park
+    /// on the mempool with work queued: the stream of a tip that never changes never ends.
+    /// Until then the wallet reports itself fully synced only to below the first queued range.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn steady_state_scans_every_queued_range_without_a_new_block() {
+        let wallet = RestoredWallet::new().await;
+        wallet.scan(1..118).await;
+        wallet.scan(150..160).await;
+        wallet.scan(209..219).await;
+        assert_eq!(wallet.unscanned().await, [118..150, 160..209]);
+        assert_eq!(
+            wallet.fully_synced().await,
+            Some(h(117)),
+            "queued blocks are not reported scanned"
+        );
+
+        let (status, reader) = status::channel(wallet.config.sync.lock_threshold());
+        status.set_tip(h(RESTORE_TIP));
+        let mut db_data = wallet
+            .database
+            .handle()
+            .await
+            .expect("opens the wallet database");
+        let (chain, params, decryptor, tip) = (
+            wallet.chain(true),
+            wallet.params(),
+            wallet.decryptor.clone(),
+            wallet.tip(),
+        );
+        let task = tokio::spawn(async move {
+            steady_state(
+                chain,
+                &params,
+                db_data.as_mut(),
+                tip,
+                Arc::new(SyncBoundary::new(h(RESTORE_TIP - 100))),
+                Arc::new(Notify::new()),
+                decryptor,
+                None,
+                status,
+                false,
+            )
+            .await
+        });
+
+        wallet.wait_until_scanned().await;
+        assert_eq!(wallet.fully_synced().await, Some(h(RESTORE_TIP)));
+        // Steady state publishes the status once a pass has scanned the queue.
+        let synced = async {
+            while reader.status(|| true) != SyncStatus::Synced {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(RESTORE_DEADLINE, synced)
+            .await
+            .expect("the wallet is reported synced");
+        assert!(!task.is_finished(), "steady state still runs");
+
+        // A rescan queued while steady state streams the mempool (as a PQ3 gap top-up or a new
+        // account queues one) is scanned without waiting for a block; until then the wallet is
+        // not reported fully synced.
+        wallet
+            .database
+            .handle()
+            .await
+            .expect("opens the wallet database")
+            .as_mut()
+            .queue_rescans(
+                nonempty::NonEmpty::singleton(h(180)..h(RESTORE_TIP + 1)),
+                ScanPriority::Historic,
+            )
+            .expect("queues a rescan");
+        assert_eq!(wallet.fully_synced().await, Some(h(179)));
+        wallet.wait_until_scanned().await;
+        assert_eq!(wallet.fully_synced().await, Some(h(RESTORE_TIP)));
+        assert!(!task.is_finished(), "steady state still runs");
+        task.abort();
+    }
+
+    /// TCASH WR4: a wallet whose startup saw a lagging view (so `initialize` set the boundary
+    /// with recovery from that view's tip, here 0) and whose steady state starts at the view's
+    /// tip, which then stays put, raises the boundary on its first pass, though the tip did not
+    /// change; history recovery then scans the blocks queued below it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn history_below_the_boundary_is_scanned_when_the_tip_stays_put() {
+        let wallet = RestoredWallet::new().await;
+        wallet.scan(50..60).await;
+        wallet.scan(118..219).await;
+        assert_eq!(wallet.unscanned().await, [1..50, 60..118]);
+
+        let (status, _reader) = status::channel(wallet.config.sync.lock_threshold());
+        let boundary = Arc::new(SyncBoundary::new(h(0)));
+        let mut db_data = wallet
+            .database
+            .handle()
+            .await
+            .expect("opens the wallet database");
+        let mut prev_tip = wallet.tip();
+        let flow = steady_state_iteration(
+            &wallet.chain(false),
+            &wallet.params(),
+            db_data.as_mut(),
+            &mut prev_tip,
+            &boundary,
+            &Notify::new(),
+            &wallet.decryptor,
+            None,
+            &status,
+            false,
+            &mut None,
+        )
+        .await
+        .expect("the pass succeeds");
+        assert!(flow.is_continue());
+        assert_eq!(prev_tip, wallet.tip(), "no new block");
+        assert_eq!(
+            boundary.get(),
+            h(RESTORE_TIP - 100),
+            "the boundary follows the tip"
+        );
+
+        let mut db_data = wallet
+            .database
+            .handle()
+            .await
+            .expect("opens the wallet database");
+        let (chain, params, decryptor) = (
+            wallet.chain(false),
+            wallet.params(),
+            wallet.decryptor.clone(),
+        );
+        let batch_size = wallet.config.sync.recover_batch_size();
+        let task = tokio::spawn(async move {
+            super::recover_history(
+                chain,
+                &params,
+                db_data.as_mut(),
+                boundary,
+                Arc::new(Notify::new()),
+                decryptor,
+                batch_size,
+                None,
+                status,
+            )
+            .await
+        });
+        wallet.wait_until_scanned().await;
+        assert_eq!(wallet.fully_synced().await, Some(h(RESTORE_TIP)));
+        task.abort();
     }
 
     // The #636 repro: the wallet DB has recorded a higher chain tip than the current

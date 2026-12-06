@@ -41,16 +41,24 @@ var StratumClient = function(options){
     this.shares = {valid: 0, invalid: 0};
 
 
+    // TCASH (CHANGES POOL-6, audit FC-24): the counters are per IP address (the server's
+    // `sharesFor`), not per connection, so reconnecting doesn't reset them. Upstream's reset also
+    // replaced `this.shares` on the wrong object, so the counters never reset.
     var considerBan = (!banning || !banning.enabled) ? function(){ return false } : function(shareValid){
-        if (shareValid === true) _this.shares.valid++;
-        else _this.shares.invalid++;
-        var totalShares = _this.shares.valid + _this.shares.invalid;
+        var shares = options.sharesFor ? options.sharesFor(_this.remoteAddress) : _this.shares;
+        if (shareValid === true) shares.valid++;
+        else shares.invalid++;
+        var totalShares = shares.valid + shares.invalid;
         if (totalShares >= banning.checkThreshold){
-            var percentBad = (_this.shares.invalid / totalShares) * 100;
-            if (percentBad < banning.invalidPercent) //reset shares
-                this.shares = {valid: 0, invalid: 0};
+            var percentBad = (shares.invalid / totalShares) * 100;
+            if (percentBad < banning.invalidPercent){ //reset shares
+                shares.valid = 0;
+                shares.invalid = 0;
+            }
             else {
-                _this.emit('triggerBan', _this.shares.invalid + ' out of the last ' + totalShares + ' shares were invalid');
+                _this.emit('triggerBan', shares.invalid + ' out of the last ' + totalShares + ' shares were invalid');
+                shares.valid = 0;
+                shares.invalid = 0;
                 _this.socket.destroy();
                 return true;
             }
@@ -62,7 +70,51 @@ var StratumClient = function(options){
         setupSocket();
     };
 
+    // TCASH (CHANGES POOL-1, audit FC-02): stratum parameters come from anyone who can reach the
+    // port. Each method's parameters are checked for type and size before they are used, and a
+    // bad request gets an error reply instead of throwing inside the socket handler (which
+    // killed the pool worker and dropped every miner).
+    var MAX_PARAM_LENGTH = 4096;
+    var MAX_WORKER_NAME_LENGTH = options.maxWorkerNameLength || 128;
+
+    function isBoundedString(value, maxLength){
+        return typeof value === 'string' && value.length <= maxLength;
+    }
+
+    function validParams(message){
+        var params = message.params;
+        switch(message.method){
+            case 'mining.authorize':
+                return Array.isArray(params) && params.length >= 1 &&
+                    isBoundedString(params[0], MAX_WORKER_NAME_LENGTH) &&
+                    getSafeString(params[0]).length > 0 &&
+                    (params.length < 2 || params[1] === null || isBoundedString(params[1], 256));
+            case 'mining.submit':
+                if (!Array.isArray(params) || params.length < 5) return false;
+                for (var i = 0; i < 5; i++){
+                    if (!isBoundedString(params[i], MAX_PARAM_LENGTH)) return false;
+                }
+                return isBoundedString(params[0], MAX_WORKER_NAME_LENGTH);
+            default:
+                return true;
+        }
+    }
+
     function handleMessage(message){
+        if (message === null || typeof message !== 'object' || Array.isArray(message) ||
+            typeof message.method !== 'string'){
+            _this.emit('malformedMessage', JSON.stringify(message));
+            return;
+        }
+        if (!validParams(message)){
+            sendJson({
+                id    : message.id === undefined ? null : message.id,
+                result: null,
+                error : [20, 'invalid parameters', null]
+            });
+            if (message.method === 'mining.submit') considerBan(false);
+            return;
+        }
         switch(message.method){
             case 'mining.subscribe':
                 handleSubscribe(message);
@@ -145,6 +197,10 @@ var StratumClient = function(options){
 
         options.authorizeFn(_this.remoteAddress, options.socket.localPort, addr, _this.workerPass, function(result) {
             _this.authorized = (!result.error && result.authorized);
+            if (_this.authorized && handshakeTimer) {
+                clearTimeout(handshakeTimer);
+                handshakeTimer = null;
+            }
 
             sendJson({
                 id     : message.id,
@@ -161,10 +217,9 @@ var StratumClient = function(options){
 
     function handleSubmit(message){
         //console.log('share submitted: ', _this.workerName, message.params[1], message.params[2], message.params[3], message.params[4], _this.extraNonce1 + message.params[3])
-        if (!_this.workerName){
-            _this.workerName = getSafeWorkerString(message.params[0]);
-        }
-        if (_this.authorized === false){
+        // TCASH (CHANGES POOL-6, audit FC-24): only an authorized connection may submit
+        // (upstream let a never-authorized client submit under any name it sent).
+        if (_this.authorized !== true){
             //console.log('not authorized')
             sendJson({
                 id    : message.id,
@@ -215,10 +270,25 @@ var StratumClient = function(options){
         options.socket.write(response);
     }
 
+    // TCASH (CHANGES POOL-6, audit FC-24): a connection that hasn't authorized within
+    // `handshakeTimeout` seconds (default 30) is closed, so idle sockets can't pile up.
+    var handshakeTimer = null;
+
     function setupSocket(){
         var socket = options.socket;
         var dataBuffer = '';
         socket.setEncoding('utf8');
+        var handshakeSeconds = options.handshakeTimeout === undefined ? 30 : options.handshakeTimeout;
+        if (handshakeSeconds > 0){
+            handshakeTimer = setTimeout(function(){
+                handshakeTimer = null;
+                if (_this.authorized !== true){
+                    _this.emit('handshakeTimeout');
+                    socket.destroy();
+                }
+            }, handshakeSeconds * 1000);
+            if (handshakeTimer && handshakeTimer.unref) handshakeTimer.unref();
+        }
 
         if (options.tcpProxyProtocol === true) {
             socket.once('data', function (d) {
@@ -259,13 +329,24 @@ var StratumClient = function(options){
                         return;
                     }
                     if (messageJson) {
-                        handleMessage(messageJson);
+                        try {
+                            handleMessage(messageJson);
+                        } catch (e) {
+                            // TCASH (CHANGES POOL-1): a request that still throws drops only
+                            // this connection, not the worker.
+                            _this.emit('clientError', e);
+                            socket.destroy();
+                        }
                     }
                 });
                 dataBuffer = incomplete;
             }
         });
         socket.on('close', function() {
+            if (handshakeTimer){
+                clearTimeout(handshakeTimer);
+                handshakeTimer = null;
+            }
             _this.emit('socketDisconnect');
         });
         socket.on('error', function(err){
@@ -377,6 +458,40 @@ var StratumServer = exports.Server = function StratumServer(options, authorizeFn
     var rebroadcastTimeout;
     var bannedIPs = {};
 
+    // TCASH (CHANGES POOL-6, audit FC-24, external review M13): connection caps and per-IP state.
+    // `maxConnections` (default 10000) caps this process's stratum connections and
+    // `maxConnectionsPerIP` (default 64) each address's; 0 turns a cap off. Behind a PROXY-protocol
+    // load balancer (`tcpProxyProtocol`) every socket comes from the proxy, so the per-IP cap is
+    // not applied there.
+    var maxConnections = options.maxConnections === undefined ? 10000 : options.maxConnections;
+    var maxConnectionsPerIP = options.maxConnectionsPerIP === undefined ? 64 : options.maxConnectionsPerIP;
+    var connectionCount = 0;
+    var ipStates = Object.create(null);
+    function ipState(ip) {
+        var key = String(ip);
+        if (!ipStates[key]) ipStates[key] = {connections: 0, shares: {valid: 0, invalid: 0}, lastSeen: Date.now()};
+        ipStates[key].lastSeen = Date.now();
+        return ipStates[key];
+    }
+    // Forget the counters of addresses with no connection for 10 minutes (or the ban time, if
+    // longer); swept at most once a minute, when a client connects.
+    var lastForget = Date.now();
+    function forgetIdleIPs() {
+        if (Date.now() - lastForget < 60 * 1000) return;
+        lastForget = Date.now();
+        var idle = Math.max(600, options.banning && options.banning.time || 0) * 1000;
+        for (var address in ipStates) {
+            var state = ipStates[address];
+            if (state.connections <= 0 && Date.now() - state.lastSeen > idle)
+                delete ipStates[address];
+        }
+    }
+    this.getConnectionCounts = function () {
+        var perIP = {};
+        for (var ip in ipStates) if (ipStates[ip].connections > 0) perIP[ip] = ipStates[ip].connections;
+        return {total: connectionCount, perIP: perIP};
+    };
+
 
     function checkBan(client) {
         if (options.banning && options.banning.enabled) {
@@ -403,6 +518,29 @@ var StratumServer = exports.Server = function StratumServer(options, authorizeFn
 
     this.handleNewClient = function (socket){
 
+        var ip = socket.remoteAddress;
+        forgetIdleIPs();
+        if (maxConnections > 0 && connectionCount >= maxConnections) {
+            _this.emit('connectionLimit', ip, 'the pool has ' + connectionCount + ' connections (maxConnections)');
+            socket.destroy();
+            return null;
+        }
+        if (maxConnectionsPerIP > 0 && options.tcpProxyProtocol !== true &&
+            ipState(ip).connections >= maxConnectionsPerIP) {
+            _this.emit('connectionLimit', ip, ip + ' has ' + ipState(ip).connections +
+                ' connections (maxConnectionsPerIP)');
+            socket.destroy();
+            return null;
+        }
+        connectionCount++;
+        var counted = ipState(ip);
+        counted.connections++;
+        socket.once('close', function () {
+            connectionCount--;
+            counted.connections--;
+            counted.lastSeen = Date.now();
+        });
+
         socket.setKeepAlive(true);
         var subscriptionId = subscriptionCounter.next();
         var client = new StratumClient(
@@ -412,7 +550,10 @@ var StratumServer = exports.Server = function StratumServer(options, authorizeFn
                 socket: socket,
                 banning: options.banning,
                 connectionTimeout: options.connectionTimeout,
-                tcpProxyProtocol: options.tcpProxyProtocol
+                tcpProxyProtocol: options.tcpProxyProtocol,
+                handshakeTimeout: options.handshakeTimeout,
+                maxWorkerNameLength: options.maxWorkerNameLength,
+                sharesFor: function (address) { return ipState(address).shares; }
             }
         );
 
@@ -425,6 +566,11 @@ var StratumServer = exports.Server = function StratumServer(options, authorizeFn
             checkBan(client);
         }).on('triggerBan', function(){
             _this.addBannedIP(client.remoteAddress);
+            // TCASH (CHANGES POOL-6): the ban applies to the address's other connections too.
+            for (var id in stratumClients) {
+                if (stratumClients[id] !== client && stratumClients[id].remoteAddress === client.remoteAddress)
+                    stratumClients[id].socket.destroy();
+            }
         }).init();
         return subscriptionId;
     };
@@ -449,13 +595,16 @@ var StratumServer = exports.Server = function StratumServer(options, authorizeFn
 
         //Interval to look through bannedIPs for old bans and remove them in order to prevent a memory leak
         if (options.banning && options.banning.enabled){
-            setInterval(function(){
+            var banPurge = setInterval(function(){
                 for (ip in bannedIPs){
                     var banTime = bannedIPs[ip];
-                    if (Date.now() - banTime > options.banning.time)
+                    // TCASH (CHANGES POOL-9, audit FC-33b): banning.time is in seconds.
+                    if (Date.now() - banTime > options.banning.time * 1000)
                         delete bannedIPs[ip];
                 }
             }, 1000 * options.banning.purgeInterval);
+            // TCASH (CHANGES POOL-6): housekeeping doesn't keep the process alive.
+            if (banPurge && banPurge.unref) banPurge.unref();
         }
 
 

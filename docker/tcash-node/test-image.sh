@@ -89,7 +89,7 @@ docker volume create "$VOLUME" >/dev/null
 docker network create --internal "$NETWORK" >/dev/null
 run_miner() {
   docker run -d --name "$PREFIX-miner" --network "$NETWORK" -v "$VOLUME":/data \
-    -e MINER_ADDRESS="$ADDRESS" -e TCASH_PEERS= -e HEALTH_MIN_PEERS=0 -e COINBASE_TAG=image-test \
+    -e MINER_ADDRESS="$ADDRESS" -e TCASH_PEERS= -e HEALTH_MIN_PEERS=0 -e COINBASE_TAG=image-test -e SOLO_BOOTSTRAP=1 -e CHECKPOINT_SYNC=0 \
     --health-interval 5s --health-start-period 5s "$IMAGE" >/dev/null
 }
 run_miner
@@ -123,7 +123,7 @@ AFTER=$(rpc "$PREFIX-miner" 18532 getblockcount '[]' | sed 's/.*"result":\([0-9]
 echo "height $AFTER after the restart (was $HEIGHT): ok"
 
 step "a second node syncs from the miner"
-docker run -d --name "$PREFIX-node" --network "$NETWORK" -e TCASH_PEERS="$PREFIX-miner:18533" "$IMAGE" >/dev/null
+docker run -d --name "$PREFIX-node" --network "$NETWORK" -e TCASH_PEERS="$PREFIX-miner:18533" -e CHECKPOINT_SYNC=0 "$IMAGE" >/dev/null
 deadline=$(($(date +%s) + 600))
 until SYNCED=$(rpc "$PREFIX-node" 18532 getblockcount '[]' 2>/dev/null | sed 's/.*"result":\([0-9]*\).*/\1/') &&
   [ "${SYNCED:-0}" -ge "$HEIGHT" ] 2>/dev/null; do

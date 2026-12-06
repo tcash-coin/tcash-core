@@ -200,7 +200,7 @@ mod tests {
                 "tcash init --network testnet --restore --phrase-file <FILE>"
             ]
         );
-        c.release.trusted_public_keys = vec!["RWQ…".into()];
+        c.release.library_public_keys = vec!["RWQ…".into()];
         assert_eq!(
             next_steps(&c, &WalletInitState::PendingInstall),
             ["tcash install"]

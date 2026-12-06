@@ -5,9 +5,9 @@ history before the first public release, which isn't in the public repository; t
 [docs/tcash/linux-verification.md](../docs/tcash/linux-verification.md) at a release tag.
 
 Run of [docs/tcash/linux-verification.md](../docs/tcash/linux-verification.md) against tag `phase3-verify`
-(commit `145cf342f`), 2026-12-03, on a maintainer's Arch Linux (Omarchy) machine: x86-64, 16 CPUs, 14 GiB RAM,
-kernel 7.2.15-1-omarchy, clang 23.1.3, protobuf 36.1, rustup 1.29.3, cargo-nextest 0.9.152. Arch
-instructions from `main` (`fca5ead13`) were followed, so RocksDB was the bundled build.
+(commit `145cf342f`), 2026-12-03, on a Linux test machine: Arch Linux, x86-64, clang 23.1.3, protobuf 36.1,
+rustup 1.29.3, cargo-nextest 0.9.152. Arch instructions from `main` (`fca5ead13`) were followed,
+so RocksDB was the bundled build.
 
 ## Result: everything passes except two step 5 tests missing from the expected list
 
@@ -35,10 +35,10 @@ names to the list or gate the tests on `zcash-networks`. Full output is in `5-un
 
 ## Deviations from the guide
 
-- `CARGO_BUILD_JOBS=6`, because this machine has 14 GiB of RAM; the guide asks for 16 GB or more. This
+- `CARGO_BUILD_JOBS=6`, because the machine had less than the 16 GB of RAM the guide asks for. This
   limits compilation only.
 - Step 4 ran with `NEXTEST_TEST_THREADS=8` (the `ci` profile's own value, used by the passing GitHub run)
-  instead of `2 * nproc` = 32, for the same memory reason. Test selection is unchanged.
+  instead of `2 * nproc`, for the same memory reason. Test selection is unchanged.
 
 ## Files
 

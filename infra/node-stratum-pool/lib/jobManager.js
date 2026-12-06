@@ -59,6 +59,13 @@ var JobCounter = function () {
         return counter.toString(16);
     };
 };
+// The Bitcoin CompactSize encoding of n, as hex (TCASH, CHANGES POOL-3).
+function compactSizeHex(n) {
+    if (n < 253) return util.packUInt16LE(n).toString('hex').slice(0, 2);
+    if (n <= 0xffff) return 'fd' + util.packUInt16LE(n).toString('hex');
+    return 'fe' + util.packUInt32LE(n).toString('hex');
+}
+
 function isHexString(s) {
     var check = String(s).toLowerCase();
     if(check.length % 2) {
@@ -96,6 +103,7 @@ var JobManager = module.exports = function JobManager(options) {
     var _this = this;
     var jobCounter = new JobCounter();
     var validJobIds = [];
+    var submitsForParent = new Set();
 
     var shareMultiplier = algos[options.coin.algorithm].multiplier;
 
@@ -183,6 +191,8 @@ var JobManager = module.exports = function JobManager(options) {
         if (isNewBlock) {
             this.validJobs = {};
             validJobIds = [];
+            // TCASH (CHANGES POOL-4): duplicates are tracked per previous block, across its jobs.
+            submitsForParent = new Set();
         }
         this.validJobs[tmpBlockTemplate.jobId] = tmpBlockTemplate;
         validJobIds.push(tmpBlockTemplate.jobId);
@@ -229,7 +239,10 @@ var JobManager = module.exports = function JobManager(options) {
             return shareError([20, 'invalid ntime'])
         }
 
-        if (nTimeInt < job.rpcData.curtime || nTimeInt > submitTime + 7200) {
+        // TCASH (CHANGES POOL-4, audit FC-23): also never later than the template's maxtime.
+        var maxTime = submitTime + 7200;
+        if (typeof job.rpcData.maxtime === 'number') maxTime = Math.min(maxTime, job.rpcData.maxtime);
+        if (nTimeInt < job.rpcData.curtime || nTimeInt > maxTime) {
             // console.log('ntime out of range !(', submitTime + 7200, '<', nTimeInt, '<', job.rpcData.curtime, ') original: ', nTime)
             return shareError([20, 'ntime out of range'])
         }
@@ -262,14 +275,37 @@ var JobManager = module.exports = function JobManager(options) {
             return shareError([20, 'Error: Incorrect size of solution (' + soln.length + '), expected ' + expectedLength]);
         }
 
+        // TCASH (CHANGES POOL-3, audit FC-03): the solution must be hex and start with the one
+        // CompactSize length prefix for (N, K). Upstream checked only its length, and the share
+        // hash covers the whole solution: a miner could resubmit one solved puzzle under other
+        // 6-digit prefixes (or a non-hex one) and be credited each time.
+        if (!/^[0-9a-fA-F]*$/.test(soln)) {
+            return shareError([20, 'invalid hex in solution']);
+        }
+        if (soln.slice(0, solutionSlice).toLowerCase() !== compactSizeHex((expectedLength - solutionSlice) / 2)) {
+            return shareError([20, 'invalid solution length prefix']);
+        }
+        soln = soln.toLowerCase();
+        if (!/^[0-9a-fA-F]{8}$/.test(nTime) || !/^[0-9a-fA-F]{64}$/.test(nonce)) {
+            return shareError([20, 'invalid hex in ntime or nonce']);
+        }
+        nTime = nTime.toLowerCase();
+        nonce = nonce.toLowerCase();
+
         if (!isHexString(extraNonce2)) {
             // console.log('invalid hex in extraNonce2');
             return shareError([20, 'invalid hex in extraNonce2']);
         }
 
-        if (!job.registerSubmit(nonce, soln)) {
+        // TCASH (CHANGES POOL-4, audit FC-23): upstream kept duplicates per job, and a new job
+        // for the same block comes every 55 s (up to 32 stay valid), so a miner who set nTime
+        // ahead could submit one solution once per job. Duplicates are now kept per previous
+        // block, keyed on nonce, nTime and solution (all canonical lower-case hex, POOL-3).
+        var submission = nonce + nTime + soln;
+        if (submitsForParent.has(submission)) {
             return shareError([22, 'duplicate share']);
         }
+        submitsForParent.add(submission);
 
         //console.log('processShare ck5')
 

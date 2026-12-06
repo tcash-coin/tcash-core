@@ -31,7 +31,11 @@ var docCookies = {
     }
 };
 
-var password = docCookies.getItem('password');
+// TCASH (CHANGES POOL-7, audit FC-22): the admin password is kept for this tab only
+// (sessionStorage), not in a cookie sent with every request and kept "forever".
+docCookies.removeItem('password');
+var password = null;
+try { password = window.sessionStorage.getItem('password'); } catch (e) {}
 
 
 function showLogin(){
@@ -62,7 +66,7 @@ function apiRequest(func, data, callback){
     httpRequest.onreadystatechange = function(){
         if (httpRequest.readyState === 4 && httpRequest.responseText){
             if (httpRequest.status === 401){
-                docCookies.removeItem('password');
+                try { window.sessionStorage.removeItem('password'); } catch (e) {}
                 $('#password').val('');
                 showLogin();
                 alert('Incorrect Password');
@@ -90,10 +94,7 @@ $('#passwordForm').submit(function(event){
     event.preventDefault();
     password = $('#password').val();
     if (password){
-        if ($('#remember').is(':checked'))
-            docCookies.setItem('password', password, Infinity);
-        else
-            docCookies.setItem('password', password);
+        try { window.sessionStorage.setItem('password', password); } catch (e) {}
         tryLogin();
     }
     return false;

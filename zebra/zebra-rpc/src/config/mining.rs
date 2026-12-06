@@ -70,6 +70,17 @@ pub struct Config {
     ///
     /// Defaults to 1. Ignored unless [`Self::internal_miner`] is enabled.
     pub internal_miner_threads: usize,
+
+    /// TCASH Testnet only: let the internal miner mine on the local chain tip while this node has
+    /// no live peers (TCASH PLAN Z10, P61 (2)).
+    ///
+    /// A node normally waits for peers before it mines, so a node that can't reach the network
+    /// doesn't mine a private chain of its own. Only the project's own bootstrap miners set this,
+    /// to start a fresh Testnet from the genesis block. It needs [`Self::internal_miner`] and has
+    /// no effect on any other network.
+    ///
+    /// Off by default.
+    pub tcash_testnet_solo_bootstrap: bool,
 }
 
 /// The default number of internal miner threads.
@@ -83,6 +94,7 @@ impl Default for Config {
             miner_memo: None,
             internal_miner: false,
             internal_miner_threads: DEFAULT_INTERNAL_MINER_THREADS,
+            tcash_testnet_solo_bootstrap: false,
         }
     }
 }

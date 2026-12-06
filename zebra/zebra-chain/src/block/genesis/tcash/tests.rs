@@ -48,11 +48,17 @@ fn embedded_genesis_blocks_match_network_genesis_hashes() {
             Some(hash),
             "{network} genesis checkpoint"
         );
-        assert_eq!(
-            network.checkpoint_list().max_height(),
-            Height(0),
-            "{network} checkpoints stay genesis-only"
-        );
+        // TCASH Testnet ships a longer list (audit T5, tested in
+        // `tcash_testnet_checkpoints_are_the_shipped_list`); Regtest stays genesis-only.
+        match kind {
+            TcashKind::Testnet => assert!(network.checkpoint_list().max_height() > Height(0)),
+            TcashKind::Regtest => assert_eq!(
+                network.checkpoint_list().max_height(),
+                Height(0),
+                "{network} checkpoints stay genesis-only"
+            ),
+            TcashKind::Mainnet => unreachable!("TCASH Mainnet has no embedded genesis block"),
+        }
 
         let embedded_hex = match kind {
             TcashKind::Testnet => include_str!("../block-tcash-testnet-0.txt"),

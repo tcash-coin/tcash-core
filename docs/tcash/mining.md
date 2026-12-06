@@ -28,7 +28,7 @@ Minimal `zebrad.toml` for a TCASH Testnet node that mines:
 network = "TcashTestnet"
 # The TCASH Testnet DNS seeder is the preferred peer source (zebrad's default on TCASH Testnet,
 # CHANGES TB9); peers.testnet.tcash.one is a fallback if the seeder can't be reached.
-# Set `initial_testnet_peers = []` instead to mine alone on a fresh network.
+# A node with no peers doesn't mine: it waits for peers (below, "Mining with no peers").
 initial_testnet_peers = ["testnet.seeder.tcash.one:18533", "peers.testnet.tcash.one:18533"]
 
 [mining]
@@ -50,6 +50,7 @@ listen_addr = "127.0.0.1:18532"
 | `mining.internal_miner_threads` | `1` (default) | Equihash solver threads, one CPU core and about 144 MB of RAM each; capped at the number of cores. Every thread stops as soon as the best tip changes or another thread's block is accepted, so threads never fork the miner's own chain (CHANGES TB19) |
 | `mining.miner_address` | a TCASH address for the same network | `tcpqtest1…` recommended (below). Without a valid one the miner waits and logs `miner parameters are required` every 20 s. A unified address needs an Ironwood or transparent receiver (Z8) |
 | `mining.extra_coinbase_data` | optional string | Appended to the coinbase input after Zebra's marker |
+| `mining.tcash_testnet_solo_bootstrap` | `false` (default) | Only for a node that bootstraps a fresh network: mine with no peers (below). Never set it on an ordinary miner |
 
 ### Miner address
 
@@ -122,15 +123,30 @@ target spacing.
 ## Mining with no peers (TCASH Testnet only)
 
 Zebra normally refuses to build block templates until its syncer says it is close to the network
-chain tip, and a node with no peers never gets there. On **TCASH Testnet**, when zebrad is built
-with `internal-miner` and `mining.internal_miner = true`, a node with **no recently live peers**
-treats its own tip as the chain tip: the mempool activates and the miner extends the local chain.
-The log says `TCASH Testnet solo mining` at startup. As soon as the node has a peer, the normal
-sync rule applies again, so mining pauses until the node has synced with its peers.
+chain tip, and a node with no peers never gets there. **A miner with no peers therefore waits and
+mines nothing**: the log says `the internal miner waits for peers` at startup. That is the
+default, and it is what you want: a node that can't reach the network (a firewall blocking
+outbound port 18533, the seeder down, the relays full) would otherwise mine a private chain from
+genesis, show coins that don't exist on the real chain, and after 1,000 blocks never be able to
+rejoin it (PLAN P61 (2)). If your miner isn't mining, check its peers (`tcash doctor`).
 
-This lets a single node bootstrap a fresh TCASH Testnet from the embedded genesis block. Be
-aware that a solo node with an old database will mine its own fork until it meets peers; the
-longer chain wins when they connect.
+**Bootstrap nodes only.** To start a fresh TCASH Testnet from the embedded genesis block, the
+project's bootstrap miner sets the opt-in:
+
+```toml
+[mining]
+internal_miner = true
+tcash_testnet_solo_bootstrap = true
+```
+
+With it, when zebrad is built with `internal-miner` and `mining.internal_miner = true`, a TCASH
+Testnet node with **no recently live peers** treats its own tip as the chain tip: the mempool
+activates and the miner extends the local chain. The log says `TCASH Testnet solo mining` at
+startup. As soon as the node has a peer, the normal sync rule applies again, so mining pauses
+until the node has synced with its peers. A bootstrap node with an old database mines its own
+fork until it meets peers; the longer chain wins when they connect. The setting is ignored on
+every other network. zebrad refuses unknown config keys, so a zebrad older than this change
+(CHANGES T10a) won't start with it.
 
 Solo mining is never enabled on TCASH Mainnet or on Zcash networks: there, mining needs at least
 one synced peer, as in upstream Zebra.
@@ -196,8 +212,9 @@ cd tcash/infra
 # CPU only (xenoncat + generic), with the tests:
 cmake -S nheqminer -B nheqminer-build -DUSE_CPU_TROMP=ON -DUSE_CUDA_DJEZO=OFF -DUSE_CUDA_TROMP=OFF -DBUILD_TESTING=ON
 cmake --build nheqminer-build --parallel "$(nproc)"
-(cd nheqminer-build && ctest --output-on-failure)   # 5 tests: cpu_generic_48_5, cpu_generic_200_9,
-                                                    # stratum_non_clean_jobs and two refusal tests
+(cd nheqminer-build && ctest --output-on-failure)   # 6 tests: cpu_generic_48_5, cpu_generic_200_9,
+                                                    # stratum_non_clean_jobs, stratum_reconnect
+                                                    # and two refusal tests
 
 # NVIDIA (cuda_djezo, GPL-3.0): CMake 3.18+ and the CUDA toolkit 12.x (nvcc; CUDA 12 is the last
 # series that builds for Maxwell and Pascal). By default it builds GPU code for sm_50 to sm_90 and
